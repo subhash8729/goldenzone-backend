@@ -17,14 +17,13 @@ async function verifyCustomerAuth(req, res, next) {
     const decoded = jwt.verify(token, config.jwtSecret);
 
     if (decoded.isAdmin) {
-      // Token is admin, not customer
       return res.status(403).json({
         success: false,
         message: 'Invalid customer token.'
       });
     }
 
-    const customers = await db.query('SELECT * FROM customers WHERE id = ?', [decoded.id]);
+    const customers = await db.query('SELECT * FROM customers WHERE id = $1', [decoded.id]);
     if (!customers || customers.length === 0) {
       return res.status(401).json({
         success: false,
@@ -50,7 +49,7 @@ async function optionalCustomerAuth(req, res, next) {
       const token = authHeader.split(' ')[1];
       const decoded = jwt.verify(token, config.jwtSecret);
       if (!decoded.isAdmin) {
-        const customers = await db.query('SELECT * FROM customers WHERE id = ?', [decoded.id]);
+        const customers = await db.query('SELECT * FROM customers WHERE id = $1', [decoded.id]);
         if (customers && customers.length > 0) {
           req.user = customers[0];
         }
@@ -83,7 +82,7 @@ async function verifyAdminAuth(req, res, next) {
       });
     }
 
-    const admins = await db.query('SELECT id, mobile_number, full_name FROM admins WHERE id = ?', [decoded.id]);
+    const admins = await db.query('SELECT id, mobile_number, full_name FROM admins WHERE id = $1', [decoded.id]);
     if (!admins || admins.length === 0) {
       return res.status(401).json({
         success: false,

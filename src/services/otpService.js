@@ -38,8 +38,8 @@ class OtpService {
 
     // Check existing active OTP for rate limiting & cooldown
     const existingRows = await db.query(
-      `SELECT * FROM otp_verifications 
-       WHERE mobile_number = ? AND is_verified = 0 AND expires_at > NOW() 
+      `SELECT * FROM otp_verifications
+       WHERE mobile_number = $1 AND is_verified = 0 AND expires_at > NOW()
        ORDER BY id DESC LIMIT 1`,
       [cleanMobile]
     );
@@ -65,15 +65,12 @@ class OtpService {
       }
     }
 
-    // Compute resend count across this active session
     const currentResendCount = existingRows.length > 0 ? (existingRows[0].resend_count || 1) + 1 : 1;
 
-    // Generate secure 6-digit random OTP
     const otp = this.generateSecureOtp();
     const otpHash = this.hashOtp(cleanMobile, otp);
-    const expiresAt = new Date(now.getTime() + 5 * 60 * 1000); // 5 minutes validity
+    const expiresAt = new Date(now.getTime() + 5 * 60 * 1000);
 
-    // Dispatch SMS via Renflair SMS Gateway API
     const renflairKey = config.renflairApiKey;
     const renflairUrl = config.renflairApiUrl || 'https://sms.renflair.in/V1.php';
     const appDomain = config.appDomain || 'goldenzone.in';
@@ -131,7 +128,6 @@ class OtpService {
       }
     } catch (smsErr) {
       if (smsErr.status) throw smsErr;
-      // Never log the raw URL, API key or OTP secret!
       console.error('❌ [Renflair SMS Gateway Error]:', smsErr.name === 'AbortError' ? 'Request timed out after 8s' : 'Network dispatch failed');
       const err = new Error('SMS service temporarily unavailable. Please try again shortly.');
       err.status = 503;
@@ -140,7 +136,7 @@ class OtpService {
 
     // Invalidate prior unverified OTPs for this number
     await db.query(
-      `UPDATE otp_verifications SET is_verified = 2 WHERE mobile_number = ? AND is_verified = 0`,
+      `UPDATE otp_verifications SET is_verified = 2 WHERE mobile_number = $1 AND is_verified = 0`,
       [cleanMobile]
     );
 
@@ -148,7 +144,7 @@ class OtpService {
     await db.query(
       `INSERT INTO otp_verifications (
         mobile_number, otp_hash, attempts, resend_count, last_sent_at, expires_at, is_verified
-      ) VALUES (?, ?, 0, ?, NOW(), ?, 0)`,
+      ) VALUES ($1, $2, 0, $3, NOW(), $4, 0)`,
       [cleanMobile, otpHash, currentResendCount, expiresAt]
     );
 
@@ -162,8 +158,6 @@ class OtpService {
 
   /**
    * Verify provided OTP securely against stored hash.
-   * @param {string} mobileNumber
-   * @param {string} otp
    */
   async verifyOtp(mobileNumber, otp) {
     if (!mobileNumber || !otp) {
@@ -177,10 +171,9 @@ class OtpService {
       return { success: false, message: 'Please enter a valid 6-digit OTP' };
     }
 
-    // Look up latest active unverified OTP for this number
     const rows = await db.query(
-      `SELECT * FROM otp_verifications 
-       WHERE mobile_number = ? AND is_verified = 0 
+      `SELECT * FROM otp_verifications
+       WHERE mobile_number = $1 AND is_verified = 0
        ORDER BY id DESC LIMIT 1`,
       [cleanMobile]
     );
@@ -191,24 +184,21 @@ class OtpService {
 
     const record = rows[0];
 
-    // Check expiry
     const now = new Date();
     const expiresAt = new Date(record.expires_at);
     if (now > expiresAt) {
-      await db.query(`UPDATE otp_verifications SET is_verified = 2 WHERE id = ?`, [record.id]);
+      await db.query(`UPDATE otp_verifications SET is_verified = 2 WHERE id = $1`, [record.id]);
       return { success: false, message: 'OTP has expired. Please request a new code.' };
     }
 
-    // Check maximum attempts limit (max 5)
     if (record.attempts >= 5) {
-      await db.query(`UPDATE otp_verifications SET is_verified = 2 WHERE id = ?`, [record.id]);
+      await db.query(`UPDATE otp_verifications SET is_verified = 2 WHERE id = $1`, [record.id]);
       return {
         success: false,
         message: 'Maximum verification attempts exceeded. For your security, this OTP is invalidated. Please request a new one.'
       };
     }
 
-    // Check hash
     const expectedHash = this.hashOtp(cleanMobile, providedOtp);
     const isMatch = crypto.timingSafeEqual(
       Buffer.from(record.otp_hash, 'utf8'),
@@ -216,11 +206,10 @@ class OtpService {
     );
 
     if (!isMatch) {
-      // Increment failed attempts counter and invalidate if max reached
       const newAttempts = record.attempts + 1;
       const isMaxReached = newAttempts >= 5;
       await db.query(
-        `UPDATE otp_verifications SET attempts = ?, is_verified = ? WHERE id = ?`,
+        `UPDATE otp_verifications SET attempts = $1, is_verified = $2 WHERE id = $3`,
         [newAttempts, isMaxReached ? 2 : 0, record.id]
       );
 
@@ -233,9 +222,8 @@ class OtpService {
       };
     }
 
-    // Invalidate OTP immediately upon successful verification (atomic mark as verified)
     await db.query(
-      `UPDATE otp_verifications SET is_verified = 1 WHERE id = ?`,
+      `UPDATE otp_verifications SET is_verified = 1 WHERE id = $1`,
       [record.id]
     );
 

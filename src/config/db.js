@@ -1,55 +1,65 @@
-const mysql = require('mysql2/promise');
+const { Pool, types } = require('pg');
 const config = require('./env');
+
+// Parse PostgreSQL INT8 (OID 20, e.g. COUNT(*)) and NUMERIC/DECIMAL (OID 1700) as JS numbers
+types.setTypeParser(20, (val) => (val === null ? null : parseInt(val, 10)));
+types.setTypeParser(1700, (val) => (val === null ? null : parseFloat(val)));
 
 let pool = null;
 
 function getPool() {
   if (!pool) {
-    pool = mysql.createPool({
-      host: config.db.host,
-      port: config.db.port,
-      user: config.db.user,
-      password: config.db.password,
-      database: config.db.database,
-      waitForConnections: config.db.waitForConnections,
-      connectionLimit: config.db.connectionLimit,
-      queueLimit: config.db.queueLimit,
-      decimalNumbers: true
+    if (!config.db.connectionString) {
+      throw new Error('DATABASE_URL (or SUPABASE_DB_URL) is not configured.');
+    }
+
+    pool = new Pool({
+      connectionString: config.db.connectionString,
+      ssl: config.db.ssl ? { rejectUnauthorized: false } : false,
+      max: config.db.max,
+      idleTimeoutMillis: config.db.idleTimeoutMillis,
+      connectionTimeoutMillis: config.db.connectionTimeoutMillis
     });
   }
   return pool;
 }
 
-// Execute query helper using parameterized statements
+/**
+ * Execute a parameterized PostgreSQL query ($1, $2, ...).
+ * Returns the result rows array, with `.insertId` (from RETURNING id) and `.affectedRows` attached.
+ */
 async function query(sql, params = []) {
   const p = getPool();
-  const [rows, fields] = await p.execute(sql, params);
+  const result = await p.query(sql, params);
+  const rows = result.rows || [];
+  rows.insertId = rows[0]?.id ?? null;
+  rows.affectedRows = result.rowCount ?? 0;
   return rows;
 }
 
-// Transaction helper
+/**
+ * Execute multiple operations inside an atomic PostgreSQL transaction.
+ */
 async function withTransaction(callback) {
   const p = getPool();
-  const connection = await p.getConnection();
+  const client = await p.connect();
   try {
-    await connection.beginTransaction();
-    const result = await callback(connection);
-    await connection.commit();
+    await client.query('BEGIN');
+    const result = await callback(client);
+    await client.query('COMMIT');
     return result;
   } catch (error) {
-    await connection.rollback();
+    await client.query('ROLLBACK');
     throw error;
   } finally {
-    connection.release();
+    client.release();
   }
 }
 
-// Check connection test
 async function testConnection() {
   try {
     const p = getPool();
-    const connection = await p.getConnection();
-    connection.release();
+    await p.query('SELECT 1');
     return { connected: true };
   } catch (error) {
     return { connected: false, error: error.message };

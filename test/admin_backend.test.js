@@ -93,28 +93,31 @@ async function runAdminBackendAudit() {
     console.log('  ✓ PASS: Malformed mobile rejected.');
 
     // 1.3 Ensure admin user exists in DB for tests
-    const adminRows = await db.query('SELECT * FROM admins WHERE mobile_number = ?', [config.adminMobile]);
+    const testAdminPassword = process.env.ADMIN_INITIAL_PASSWORD || 'TestAdminPass_999';
+    const adminRows = await db.query('SELECT * FROM admins WHERE mobile_number = $1', [config.adminMobile]);
     let adminRecord;
     if (adminRows.length === 0) {
-      const passwordHash = await bcrypt.hash('Subhash29', 10);
+      const passwordHash = await bcrypt.hash(testAdminPassword, 10);
       const insert = await db.query(
-        'INSERT INTO admins (mobile_number, password_hash, full_name) VALUES (?, ?, ?)',
+        'INSERT INTO admins (mobile_number, password_hash, full_name) VALUES ($1, $2, $3) RETURNING id',
         [config.adminMobile, passwordHash, 'Master Admin']
       );
-      adminRecord = { id: insert.insertId, mobile_number: config.adminMobile, full_name: 'Master Admin' };
+      adminRecord = { id: insert[0].id, mobile_number: config.adminMobile, full_name: 'Master Admin' };
     } else {
       adminRecord = adminRows[0];
+      const passwordHash = await bcrypt.hash(testAdminPassword, 10);
+      await db.query('UPDATE admins SET password_hash = $1 WHERE id = $2', [passwordHash, adminRecord.id]);
     }
 
     // Generate known OTP directly into otp_verifications for testing
     const testOtpCode = '654321';
     const testOtpHash = otpService.hashOtp(config.adminMobile, testOtpCode);
-    await db.query('DELETE FROM otp_verifications WHERE mobile_number = ?', [config.adminMobile]);
+    await db.query('DELETE FROM otp_verifications WHERE mobile_number = $1', [config.adminMobile]);
     const nowDt = new Date();
     const expDt = new Date(Date.now() + 15 * 60 * 1000);
     await db.query(
       `INSERT INTO otp_verifications (mobile_number, otp_hash, attempts, resend_count, last_sent_at, expires_at, is_verified)
-       VALUES (?, ?, 0, 1, ?, ?, 0)`,
+       VALUES ($1, $2, 0, 1, $3, $4, 0)`,
       [config.adminMobile, testOtpHash, nowDt, expDt]
     );
 
@@ -129,7 +132,7 @@ async function runAdminBackendAudit() {
       throw new Error(`Expected 401 for wrong password, got ${wrongPassLogin.status}`);
     }
     // Verify OTP record is still unconsumed
-    const [otpCheck] = await db.query('SELECT is_verified FROM otp_verifications WHERE mobile_number = ?', [config.adminMobile]);
+    const [otpCheck] = await db.query('SELECT is_verified FROM otp_verifications WHERE mobile_number = $1', [config.adminMobile]);
     if (otpCheck.is_verified !== 0) {
       throw new Error('Security flaw: OTP was consumed despite password failure!');
     }
@@ -138,7 +141,7 @@ async function runAdminBackendAudit() {
     // 1.5 Admin Login with wrong OTP
     const wrongOtpLogin = await request('POST', '/api/auth/admin/login', {}, {
       mobile_number: config.adminMobile,
-      password: 'Subhash29',
+      password: testAdminPassword,
       otp: '000000'
     });
     console.log(`[1.5] Admin Login with wrong OTP: Status=${wrongOtpLogin.status}`);
@@ -150,7 +153,7 @@ async function runAdminBackendAudit() {
     // 1.6 Admin Login with valid credentials
     const validLogin = await request('POST', '/api/auth/admin/login', {}, {
       mobile_number: config.adminMobile,
-      password: 'Subhash29',
+      password: testAdminPassword,
       otp: testOtpCode
     });
     console.log(`[1.6] Admin Login with valid credentials: Status=${validLogin.status}`);
@@ -196,10 +199,10 @@ async function runAdminBackendAudit() {
     const lockoutMobile = '9199999999';
     const lockoutOtp = '112233';
     const lockoutHash = otpService.hashOtp(lockoutMobile, lockoutOtp);
-    await db.query('DELETE FROM otp_verifications WHERE mobile_number = ?', [lockoutMobile]);
+    await db.query('DELETE FROM otp_verifications WHERE mobile_number = $1', [lockoutMobile]);
     await db.query(
       `INSERT INTO otp_verifications (mobile_number, otp_hash, attempts, resend_count, last_sent_at, expires_at, is_verified)
-       VALUES (?, ?, 0, 1, ?, ?, 0)`,
+       VALUES ($1, $2, 0, 1, $3, $4, 0)`,
       [lockoutMobile, lockoutHash, nowDt, expDt]
     );
 
@@ -210,7 +213,7 @@ async function runAdminBackendAudit() {
     }
 
     // Verify record is now invalidated (is_verified = 2)
-    const [lockedRecord] = await db.query('SELECT attempts, is_verified FROM otp_verifications WHERE mobile_number = ?', [lockoutMobile]);
+    const [lockedRecord] = await db.query('SELECT attempts, is_verified FROM otp_verifications WHERE mobile_number = $1', [lockoutMobile]);
     console.log(`[2.1] Post-lockout state in DB: attempts=${lockedRecord.attempts}, is_verified=${lockedRecord.is_verified}`);
     if (lockedRecord.attempts !== 5 || lockedRecord.is_verified !== 2) {
       throw new Error('Lockout check failed: OTP was not invalidated after 5 failed attempts.');
@@ -280,8 +283,8 @@ async function runAdminBackendAudit() {
       throw new Error(`Expected 200 for product update, got ${updateProd.status}`);
     }
 
-    const [updatedRow] = await db.query('SELECT name, regular_price, is_recommended FROM products WHERE id = ?', [createdProductId]);
-    if (updatedRow.name !== 'Updated Sovereign Ring' || updatedRow.is_recommended !== 1) {
+    const [updatedRow] = await db.query('SELECT name, regular_price, is_recommended FROM products WHERE id = $1', [createdProductId]);
+    if (updatedRow.name !== 'Updated Sovereign Ring' || !updatedRow.is_recommended) {
       throw new Error('Product update failed or clobbered is_recommended flag!');
     }
     console.log('  ✓ PASS: Product updated without clobbering omitted flags.');
@@ -297,8 +300,8 @@ async function runAdminBackendAudit() {
     if (toggleRes.status !== 200 || toggleRes.body.value !== true) {
       throw new Error(`Expected toggle status 200, got ${toggleRes.status}`);
     }
-    const [toggledRow] = await db.query('SELECT is_out_of_stock FROM products WHERE id = ?', [createdProductId]);
-    if (toggledRow.is_out_of_stock !== 1) {
+    const [toggledRow] = await db.query('SELECT is_out_of_stock FROM products WHERE id = $1', [createdProductId]);
+    if (!toggledRow.is_out_of_stock) {
       throw new Error('Database toggle mismatch!');
     }
     console.log('  ✓ PASS: Stock toggle works correctly.');
@@ -324,11 +327,11 @@ async function runAdminBackendAudit() {
     if (deleteProdRes.status !== 200) {
       throw new Error(`Expected 200 for product delete, got ${deleteProdRes.status}`);
     }
-    const deletedProdRows = await db.query('SELECT * FROM products WHERE id = ?', [createdProductId]);
+    const deletedProdRows = await db.query('SELECT * FROM products WHERE id = $1', [createdProductId]);
     if (deletedProdRows.length > 0) {
       throw new Error('Product row was not permanently deleted from database!');
     }
-    const deletedProdImages = await db.query('SELECT * FROM product_images WHERE product_id = ?', [createdProductId]);
+    const deletedProdImages = await db.query('SELECT * FROM product_images WHERE product_id = $1', [createdProductId]);
     if (deletedProdImages.length > 0) {
       throw new Error('Product images were not cleaned up!');
     }
@@ -350,9 +353,10 @@ async function runAdminBackendAudit() {
     const custInsert = await db.query(
       `INSERT INTO customers (mobile_number, full_name, address, state, district, pincode)
        VALUES ('7976580999', 'Order Tester', '123 Golden St', 'Rajasthan', 'Jaipur', '302001')
-       ON DUPLICATE KEY UPDATE full_name = VALUES(full_name)`
+       ON CONFLICT (mobile_number) DO UPDATE SET full_name = EXCLUDED.full_name
+       RETURNING id`
     );
-    testCustomerId = custInsert.insertId || (await db.query("SELECT id FROM customers WHERE mobile_number = '7976580999'"))[0].id;
+    testCustomerId = custInsert[0].id;
 
     // Create a real order in orders table
     const testOrderNum = `GZ-TEST-${Date.now().toString().slice(-6)}`;
@@ -361,11 +365,12 @@ async function runAdminBackendAudit() {
         order_number, user_id, full_name, primary_mobile, address, state, district, pincode,
         subtotal, total_amount, payment_mode, advance_amount, remaining_cod_amount,
         payment_status, is_shipped, is_delivered
-      ) VALUES (?, ?, 'Order Tester', '7976580999', '123 Golden St', 'Rajasthan', 'Jaipur', '302001',
-        1500.00, 1500.00, 'COD', 200.00, 1300.00, 'PAID', 0, 0)`,
+      ) VALUES ($1, $2, 'Order Tester', '7976580999', '123 Golden St', 'Rajasthan', 'Jaipur', '302001',
+        1500.00, 1500.00, 'COD', 200.00, 1300.00, 'PAID', FALSE, FALSE)
+      RETURNING id`,
       [testOrderNum, testCustomerId]
     );
-    createdOrderId = orderInsert.insertId;
+    createdOrderId = orderInsert[0].id;
 
     // 4.1 Order listing for Admin
     const adminOrdersRes = await request('GET', '/api/orders/admin/all', {
@@ -456,7 +461,7 @@ async function runAdminBackendAudit() {
     if (softDelOrder.status !== 200) {
       throw new Error(`Failed to soft-delete order, status=${softDelOrder.status}`);
     }
-    const [deletedOrderRow] = await db.query('SELECT deleted_at FROM orders WHERE id = ?', [createdOrderId]);
+    const [deletedOrderRow] = await db.query('SELECT deleted_at FROM orders WHERE id = $1', [createdOrderId]);
     if (!deletedOrderRow || !deletedOrderRow.deleted_at) {
       throw new Error('Order row was permanently deleted or deleted_at not set!');
     }
@@ -552,20 +557,20 @@ async function runAdminBackendAudit() {
     // ----------------------------------------------------
     console.log('\n--- CLEANUP ---');
     if (createdOrderId) {
-      await db.query('DELETE FROM payments WHERE order_id = ?', [createdOrderId]);
-      await db.query('DELETE FROM order_items WHERE order_id = ?', [createdOrderId]);
-      await db.query('DELETE FROM orders WHERE id = ?', [createdOrderId]);
+      await db.query('DELETE FROM payments WHERE order_id = $1', [createdOrderId]);
+      await db.query('DELETE FROM order_items WHERE order_id = $1', [createdOrderId]);
+      await db.query('DELETE FROM orders WHERE id = $1', [createdOrderId]);
     }
     if (createdProductId) {
-      await db.query('DELETE FROM product_images WHERE product_id = ?', [createdProductId]);
-      await db.query('DELETE FROM products WHERE id = ?', [createdProductId]);
+      await db.query('DELETE FROM product_images WHERE product_id = $1', [createdProductId]);
+      await db.query('DELETE FROM products WHERE id = $1', [createdProductId]);
     }
     if (testCustomerId) {
-      await db.query('DELETE FROM orders WHERE user_id = ?', [testCustomerId]);
-      await db.query('DELETE FROM customers WHERE id = ?', [testCustomerId]);
+      await db.query('DELETE FROM orders WHERE user_id = $1', [testCustomerId]);
+      await db.query('DELETE FROM customers WHERE id = $1', [testCustomerId]);
     }
-    await db.query('DELETE FROM enquiries WHERE name = ?', ['Enquiry Tester']);
-    await db.query('DELETE FROM otp_verifications WHERE mobile_number IN (?, ?)', [config.adminMobile, lockoutMobile]);
+    await db.query('DELETE FROM enquiries WHERE name = $1', ['Enquiry Tester']);
+    await db.query('DELETE FROM otp_verifications WHERE mobile_number = ANY($1::text[])', [[config.adminMobile, lockoutMobile]]);
     console.log('✓ Cleanup completed.');
 
     console.log('\n====================================================');

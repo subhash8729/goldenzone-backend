@@ -1,7 +1,6 @@
 const db = require('../config/db');
 const { logAdminAction } = require('./authController');
 
-// Calculate discount percentage safely
 function calculateDiscount(regularPrice, discountedPrice) {
   const reg = parseFloat(regularPrice);
   const disc = parseFloat(discountedPrice);
@@ -11,14 +10,12 @@ function calculateDiscount(regularPrice, discountedPrice) {
   return Math.round(((reg - disc) / reg) * 100);
 }
 
-// Generate SKU e.g. KAL-CHA-101
 function generateSku(categoryName, id) {
   const prefix = (categoryName || 'GEN').substring(0, 3).toUpperCase();
   const randomSuffix = Math.floor(100 + Math.random() * 900);
   return `KAL-${prefix}-${id || randomSuffix}`;
 }
 
-// Generate URL slug from title
 function slugify(text) {
   return text
     .toString()
@@ -54,46 +51,64 @@ exports.getProducts = async (req, res, next) => {
     const params = [];
     const countParams = [];
 
-    let whereSql = `WHERE p.is_active = 1`;
+    let whereSql = `WHERE p.is_active = TRUE`;
 
     if (category) {
-      whereSql += ` AND (c.slug = ? OR c.id = ?)`;
-      params.push(category, category);
-      countParams.push(category, category);
+      const catStr = String(category).trim();
+      if (/^\d+$/.test(catStr)) {
+        const slugIdx = params.length + 1;
+        const idIdx = params.length + 2;
+        whereSql += ` AND (c.slug = $${slugIdx} OR c.id = $${idIdx})`;
+        params.push(catStr, parseInt(catStr, 10));
+        countParams.push(catStr, parseInt(catStr, 10));
+      } else {
+        const slugIdx = params.length + 1;
+        whereSql += ` AND c.slug = $${slugIdx}`;
+        params.push(catStr);
+        countParams.push(catStr);
+      }
     }
 
     if (search && search.trim()) {
       const searchTerm = `%${search.trim()}%`;
-      whereSql += ` AND (p.name LIKE ? OR p.sku LIKE ? OR p.tags LIKE ?)`;
-      params.push(searchTerm, searchTerm, searchTerm);
-      countParams.push(searchTerm, searchTerm, searchTerm);
+      const termIdx = params.length + 1;
+      whereSql += ` AND (p.name ILIKE $${termIdx} OR p.sku ILIKE $${termIdx} OR p.tags ILIKE $${termIdx})`;
+      params.push(searchTerm);
+      countParams.push(searchTerm);
     }
 
     if (min_price) {
-      whereSql += ` AND p.discounted_price >= ?`;
-      params.push(parseFloat(min_price));
-      countParams.push(parseFloat(min_price));
+      const minVal = parseFloat(min_price);
+      if (!isNaN(minVal)) {
+        const idx = params.length + 1;
+        whereSql += ` AND p.discounted_price >= $${idx}`;
+        params.push(minVal);
+        countParams.push(minVal);
+      }
     }
 
     if (max_price) {
-      whereSql += ` AND p.discounted_price <= ?`;
-      params.push(parseFloat(max_price));
-      countParams.push(parseFloat(max_price));
+      const maxVal = parseFloat(max_price);
+      if (!isNaN(maxVal)) {
+        const idx = params.length + 1;
+        whereSql += ` AND p.discounted_price <= $${idx}`;
+        params.push(maxVal);
+        countParams.push(maxVal);
+      }
     }
 
     if (is_recommended === 'true' || is_recommended === '1') {
-      whereSql += ` AND p.is_recommended = 1`;
+      whereSql += ` AND p.is_recommended = TRUE`;
     }
 
     if (is_bestseller === 'true' || is_bestseller === '1') {
-      whereSql += ` AND p.is_bestseller = 1`;
+      whereSql += ` AND p.is_bestseller = TRUE`;
     }
 
     if (is_new_arrival === 'true' || is_new_arrival === '1') {
-      whereSql += ` AND p.is_new_arrival = 1`;
+      whereSql += ` AND p.is_new_arrival = TRUE`;
     }
 
-    // Sorting
     let orderSql = `ORDER BY p.id DESC`;
     if (sort === 'price_asc') {
       orderSql = `ORDER BY p.discounted_price ASC`;
@@ -105,9 +120,8 @@ exports.getProducts = async (req, res, next) => {
       orderSql = `ORDER BY p.is_bestseller DESC, p.id DESC`;
     }
 
-    // Total count
     const totalCountRows = await db.query(
-      `SELECT COUNT(*) as total
+      `SELECT COUNT(*) AS total
        FROM products p
        LEFT JOIN categories c ON p.category_id = c.id
        ${whereSql}`,
@@ -115,19 +129,21 @@ exports.getProducts = async (req, res, next) => {
     );
     const totalItems = totalCountRows[0].total;
 
-    // Items with first primary image
+    const limitIdx = params.length + 1;
+    const offsetIdx = params.length + 2;
+
     const products = await db.query(
-      `SELECT p.*, c.name as category_name, c.slug as category_slug,
-              (SELECT pi.image_url 
-               FROM product_images pi 
-               WHERE pi.product_id = p.id 
-               ORDER BY pi.image_order ASC, pi.id ASC 
-               LIMIT 1) as primary_image
+      `SELECT p.*, c.name AS category_name, c.slug AS category_slug,
+              (SELECT pi.image_url
+               FROM product_images pi
+               WHERE pi.product_id = p.id
+               ORDER BY pi.image_order ASC, pi.id ASC
+               LIMIT 1) AS primary_image
        FROM products p
        LEFT JOIN categories c ON p.category_id = c.id
        ${whereSql}
        ${orderSql}
-       LIMIT ? OFFSET ?`,
+       LIMIT $${limitIdx} OFFSET $${offsetIdx}`,
       [...params, pageSize, offset]
     );
 
@@ -161,15 +177,26 @@ exports.getProducts = async (req, res, next) => {
 exports.getProductDetail = async (req, res, next) => {
   try {
     const { identifier } = req.params;
+    const idStr = String(identifier || '').trim();
+    const isNumeric = /^\d+$/.test(idStr);
 
-    const products = await db.query(
-      `SELECT p.*, c.name as category_name, c.slug as category_slug
-       FROM products p
-       LEFT JOIN categories c ON p.category_id = c.id
-       WHERE (p.slug = ? OR p.id = ?) AND p.is_active = 1
-       LIMIT 1`,
-      [identifier, identifier]
-    );
+    const products = isNumeric
+      ? await db.query(
+          `SELECT p.*, c.name AS category_name, c.slug AS category_slug
+           FROM products p
+           LEFT JOIN categories c ON p.category_id = c.id
+           WHERE (p.slug = $1 OR p.id = $2) AND p.is_active = TRUE
+           LIMIT 1`,
+          [idStr, parseInt(idStr, 10)]
+        )
+      : await db.query(
+          `SELECT p.*, c.name AS category_name, c.slug AS category_slug
+           FROM products p
+           LEFT JOIN categories c ON p.category_id = c.id
+           WHERE p.slug = $1 AND p.is_active = TRUE
+           LIMIT 1`,
+          [idStr]
+        );
 
     if (products.length === 0) {
       return res.status(404).json({ success: false, message: 'Product not found' });
@@ -177,34 +204,31 @@ exports.getProductDetail = async (req, res, next) => {
 
     const product = products[0];
 
-    // Fetch all gallery images
     const images = await db.query(
-      `SELECT id, image_url, image_order 
-       FROM product_images 
-       WHERE product_id = ? 
+      `SELECT id, image_url, image_order
+       FROM product_images
+       WHERE product_id = $1
        ORDER BY image_order ASC, id ASC`,
       [product.id]
     );
 
-    // Fetch approved customer reviews
     const reviews = await db.query(
       `SELECT id, customer_name, rating, review_text, image_url, created_at
        FROM reviews
-       WHERE product_id = ? AND is_approved = 1
+       WHERE product_id = $1 AND is_approved = TRUE
        ORDER BY id DESC`,
       [product.id]
     );
 
-    // Fetch related/recommended products from same category
     const related = await db.query(
       `SELECT p.id, p.name, p.slug, p.regular_price, p.discounted_price, p.is_out_of_stock,
-              (SELECT pi.image_url 
-               FROM product_images pi 
-               WHERE pi.product_id = p.id 
-               ORDER BY pi.image_order ASC 
-               LIMIT 1) as primary_image
+              (SELECT pi.image_url
+               FROM product_images pi
+               WHERE pi.product_id = p.id
+               ORDER BY pi.image_order ASC, pi.id ASC
+               LIMIT 1) AS primary_image
        FROM products p
-       WHERE p.category_id = ? AND p.id != ? AND p.is_active = 1
+       WHERE p.category_id = $1 AND p.id <> $2 AND p.is_active = TRUE
        LIMIT 8`,
       [product.category_id, product.id]
     );
@@ -222,7 +246,7 @@ exports.getProductDetail = async (req, res, next) => {
       image_records: images,
       reviews,
       review_count: reviews.length,
-      average_rating: reviews.length > 0 
+      average_rating: reviews.length > 0
         ? (reviews.reduce((acc, r) => acc + r.rating, 0) / reviews.length).toFixed(1)
         : '4.9',
       related: related.map((r) => ({
@@ -260,77 +284,91 @@ exports.getAdminProducts = async (req, res, next) => {
     let whereSql = `WHERE 1=1`;
 
     if (category_id) {
-      whereSql += ` AND p.category_id = ?`;
-      params.push(parseInt(category_id, 10));
-      countParams.push(parseInt(category_id, 10));
+      const catIdNum = parseInt(category_id, 10);
+      if (!Number.isNaN(catIdNum)) {
+        const idx = params.length + 1;
+        whereSql += ` AND p.category_id = $${idx}`;
+        params.push(catIdNum);
+        countParams.push(catIdNum);
+      }
     }
 
     if (is_out_of_stock !== undefined && is_out_of_stock !== '') {
-      whereSql += ` AND p.is_out_of_stock = ?`;
-      params.push(is_out_of_stock === 'true' || is_out_of_stock === '1' ? 1 : 0);
-      countParams.push(is_out_of_stock === 'true' || is_out_of_stock === '1' ? 1 : 0);
+      const idx = params.length + 1;
+      const val = is_out_of_stock === 'true' || is_out_of_stock === '1';
+      whereSql += ` AND p.is_out_of_stock = $${idx}`;
+      params.push(val);
+      countParams.push(val);
     }
 
     if (is_recommended !== undefined && is_recommended !== '') {
-      whereSql += ` AND p.is_recommended = ?`;
-      params.push(is_recommended === 'true' || is_recommended === '1' ? 1 : 0);
-      countParams.push(is_recommended === 'true' || is_recommended === '1' ? 1 : 0);
+      const idx = params.length + 1;
+      const val = is_recommended === 'true' || is_recommended === '1';
+      whereSql += ` AND p.is_recommended = $${idx}`;
+      params.push(val);
+      countParams.push(val);
     }
 
     if (is_bestseller !== undefined && is_bestseller !== '') {
-      whereSql += ` AND p.is_bestseller = ?`;
-      params.push(is_bestseller === 'true' || is_bestseller === '1' ? 1 : 0);
-      countParams.push(is_bestseller === 'true' || is_bestseller === '1' ? 1 : 0);
+      const idx = params.length + 1;
+      const val = is_bestseller === 'true' || is_bestseller === '1';
+      whereSql += ` AND p.is_bestseller = $${idx}`;
+      params.push(val);
+      countParams.push(val);
     }
 
     if (is_active !== undefined && is_active !== '') {
-      whereSql += ` AND p.is_active = ?`;
-      params.push(is_active === 'true' || is_active === '1' ? 1 : 0);
-      countParams.push(is_active === 'true' || is_active === '1' ? 1 : 0);
+      const idx = params.length + 1;
+      const val = is_active === 'true' || is_active === '1';
+      whereSql += ` AND p.is_active = $${idx}`;
+      params.push(val);
+      countParams.push(val);
     }
 
     if (search && search.trim()) {
       const searchTerm = `%${search.trim()}%`;
-      whereSql += ` AND (p.name LIKE ? OR p.sku LIKE ? OR p.tags LIKE ?)`;
-      params.push(searchTerm, searchTerm, searchTerm);
-      countParams.push(searchTerm, searchTerm, searchTerm);
+      const idx = params.length + 1;
+      whereSql += ` AND (p.name ILIKE $${idx} OR p.sku ILIKE $${idx} OR p.tags ILIKE $${idx})`;
+      params.push(searchTerm);
+      countParams.push(searchTerm);
     }
 
     const totalCountRows = await db.query(
-      `SELECT COUNT(*) as total FROM products p ${whereSql}`,
+      `SELECT COUNT(*) AS total FROM products p ${whereSql}`,
       countParams
     );
     const totalItems = totalCountRows[0].total;
 
+    const limitIdx = params.length + 1;
+    const offsetIdx = params.length + 2;
+
     const products = await db.query(
-      `SELECT p.*, c.name as category_name,
-              (SELECT pi.image_url 
-               FROM product_images pi 
-               WHERE pi.product_id = p.id 
-               ORDER BY pi.image_order ASC 
-               LIMIT 1) as primary_image,
-              (SELECT COUNT(*) 
-               FROM product_images pi 
-               WHERE pi.product_id = p.id) as image_count
+      `SELECT p.*, c.name AS category_name,
+              (SELECT pi.image_url
+               FROM product_images pi
+               WHERE pi.product_id = p.id
+               ORDER BY pi.image_order ASC, pi.id ASC
+               LIMIT 1) AS primary_image,
+              (SELECT COUNT(*)
+               FROM product_images pi
+               WHERE pi.product_id = p.id) AS image_count
        FROM products p
        LEFT JOIN categories c ON p.category_id = c.id
        ${whereSql}
        ORDER BY p.id DESC
-       LIMIT ? OFFSET ?`,
+       LIMIT $${limitIdx} OFFSET $${offsetIdx}`,
       [...params, pageSize, offset]
     );
 
-    // Fetch all images for all retrieved products to give admin full multi-image access
     const productIds = products.map((p) => p.id);
-    let imagesByProductId = {};
+    const imagesByProductId = {};
     if (productIds.length > 0) {
-      const placeholders = productIds.map(() => '?').join(',');
       const allImages = await db.query(
-        `SELECT id, product_id, image_url, image_order 
-         FROM product_images 
-         WHERE product_id IN (${placeholders}) 
+        `SELECT id, product_id, image_url, image_order
+         FROM product_images
+         WHERE product_id = ANY($1::int[])
          ORDER BY image_order ASC, id ASC`,
-        productIds
+        [productIds]
       );
       for (const img of allImages) {
         if (!imagesByProductId[img.product_id]) {
@@ -388,11 +426,11 @@ exports.createProduct = async (req, res, next) => {
       description,
       regular_price,
       discounted_price,
-      is_recommended = 0,
-      is_bestseller = 0,
-      is_new_arrival = 0,
-      is_out_of_stock = 0,
-      is_active = 1,
+      is_recommended = false,
+      is_bestseller = false,
+      is_new_arrival = false,
+      is_out_of_stock = false,
+      is_active = true,
       tags = '',
       images = []
     } = req.body;
@@ -401,7 +439,8 @@ exports.createProduct = async (req, res, next) => {
       return res.status(400).json({ success: false, message: 'Product name is required' });
     }
 
-    if (!category_id) {
+    const targetCategoryId = parseInt(category_id, 10);
+    if (!category_id || Number.isNaN(targetCategoryId) || targetCategoryId <= 0) {
       return res.status(400).json({ success: false, message: 'Category is required' });
     }
 
@@ -420,7 +459,6 @@ exports.createProduct = async (req, res, next) => {
       return res.status(400).json({ success: false, message: 'Discounted price cannot be greater than regular price' });
     }
 
-    // Filter valid image URLs (up to 10 max)
     const validImages = (Array.isArray(images) ? images : [])
       .map((url) => (typeof url === 'string' ? url.trim() : ''))
       .filter((url) => url.length > 0 && /^https?:\/\//i.test(url))
@@ -430,52 +468,52 @@ exports.createProduct = async (req, res, next) => {
       return res.status(400).json({ success: false, message: 'At least one valid product image URL is required' });
     }
 
-    // Verify category exists
-    const categories = await db.query('SELECT name FROM categories WHERE id = ?', [category_id]);
+    const categories = await db.query('SELECT name FROM categories WHERE id = $1', [targetCategoryId]);
     if (categories.length === 0) {
       return res.status(400).json({ success: false, message: 'Invalid category selected' });
     }
 
     const categoryName = categories[0].name;
     const baseSlug = slugify(name);
-    const uniqueSlug = `${baseSlug}-${Date.now().toString().slice(-4)}`;
+    const uniqueSlug = req.body.slug && req.body.slug.trim()
+      ? req.body.slug.trim()
+      : `${baseSlug}-${Date.now().toString().slice(-4)}`;
     const sku = req.body.sku && req.body.sku.trim() ? req.body.sku.trim() : generateSku(categoryName);
 
-    const skuConflict = await db.query('SELECT id FROM products WHERE sku = ?', [sku]);
+    const skuConflict = await db.query('SELECT id FROM products WHERE sku = $1', [sku]);
     if (skuConflict.length > 0) {
       return res.status(400).json({ success: false, message: 'This SKU is already in use.' });
     }
 
-    // Run transaction
     const result = await db.withTransaction(async (conn) => {
-      const [prodInsert] = await conn.execute(
+      const { rows: prodInsert } = await conn.query(
         `INSERT INTO products (
           sku, name, slug, category_id, description, regular_price, discounted_price,
           is_recommended, is_bestseller, is_new_arrival, is_out_of_stock, is_active, tags
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
+        RETURNING id`,
         [
           sku,
           name.trim(),
           uniqueSlug,
-          category_id,
+          targetCategoryId,
           description || '',
           regPrice,
           discPrice,
-          is_recommended ? 1 : 0,
-          is_bestseller ? 1 : 0,
-          is_new_arrival ? 1 : 0,
-          is_out_of_stock ? 1 : 0,
-          is_active ? 1 : 0,
+          Boolean(is_recommended),
+          Boolean(is_bestseller),
+          Boolean(is_new_arrival),
+          Boolean(is_out_of_stock),
+          Boolean(is_active),
           tags || ''
         ]
       );
 
-      const productId = prodInsert.insertId;
+      const productId = prodInsert[0].id;
 
-      // Insert product images
       for (let i = 0; i < validImages.length; i++) {
-        await conn.execute(
-          `INSERT INTO product_images (product_id, image_url, image_order) VALUES (?, ?, ?)`,
+        await conn.query(
+          `INSERT INTO product_images (product_id, image_url, image_order) VALUES ($1, $2, $3)`,
           [productId, validImages[i], i + 1]
         );
       }
@@ -499,7 +537,11 @@ exports.createProduct = async (req, res, next) => {
 // 3. Admin: Update product details
 exports.updateProduct = async (req, res, next) => {
   try {
-    const { id } = req.params;
+    const productId = parseInt(req.params.id, 10);
+    if (Number.isNaN(productId) || productId <= 0) {
+      return res.status(404).json({ success: false, message: 'Product not found' });
+    }
+
     const {
       name,
       category_id,
@@ -515,7 +557,7 @@ exports.updateProduct = async (req, res, next) => {
       images
     } = req.body;
 
-    const existing = await db.query('SELECT * FROM products WHERE id = ?', [id]);
+    const existing = await db.query('SELECT * FROM products WHERE id = $1', [productId]);
     if (existing.length === 0) {
       return res.status(404).json({ success: false, message: 'Product not found' });
     }
@@ -527,7 +569,11 @@ exports.updateProduct = async (req, res, next) => {
     const updatedName = (name && name.trim()) ? name.trim() : current.name;
     const targetCategoryId = category_id !== undefined ? parseInt(category_id, 10) : current.category_id;
 
-    const categories = await db.query('SELECT id FROM categories WHERE id = ?', [targetCategoryId]);
+    if (Number.isNaN(targetCategoryId) || targetCategoryId <= 0) {
+      return res.status(400).json({ success: false, message: 'Invalid category selected' });
+    }
+
+    const categories = await db.query('SELECT id FROM categories WHERE id = $1', [targetCategoryId]);
     if (categories.length === 0) {
       return res.status(400).json({ success: false, message: 'Invalid category selected' });
     }
@@ -540,14 +586,12 @@ exports.updateProduct = async (req, res, next) => {
       return res.status(400).json({ success: false, message: 'Discounted price cannot be greater than regular price' });
     }
 
-    // Preserve existing boolean flags if omitted in request
-    const recVal = is_recommended !== undefined ? (is_recommended ? 1 : 0) : current.is_recommended;
-    const bestVal = is_bestseller !== undefined ? (is_bestseller ? 1 : 0) : current.is_bestseller;
-    const newArrivalVal = is_new_arrival !== undefined ? (is_new_arrival ? 1 : 0) : current.is_new_arrival;
-    const outOfStockVal = is_out_of_stock !== undefined ? (is_out_of_stock ? 1 : 0) : current.is_out_of_stock;
-    const activeVal = is_active !== undefined ? (is_active ? 1 : 0) : current.is_active;
+    const recVal = is_recommended !== undefined ? Boolean(is_recommended) : Boolean(current.is_recommended);
+    const bestVal = is_bestseller !== undefined ? Boolean(is_bestseller) : Boolean(current.is_bestseller);
+    const newArrivalVal = is_new_arrival !== undefined ? Boolean(is_new_arrival) : Boolean(current.is_new_arrival);
+    const outOfStockVal = is_out_of_stock !== undefined ? Boolean(is_out_of_stock) : Boolean(current.is_out_of_stock);
+    const activeVal = is_active !== undefined ? Boolean(is_active) : Boolean(current.is_active);
 
-    // Filter valid image URLs if provided (up to 10 max)
     let validImages = null;
     if (Array.isArray(images) && images.length > 0) {
       validImages = images
@@ -557,20 +601,20 @@ exports.updateProduct = async (req, res, next) => {
     }
 
     await db.withTransaction(async (conn) => {
-      await conn.execute(
+      await conn.query(
         `UPDATE products
-         SET name = ?,
-             category_id = ?,
-             description = ?,
-             regular_price = ?,
-             discounted_price = ?,
-             is_recommended = ?,
-             is_bestseller = ?,
-             is_new_arrival = ?,
-             is_out_of_stock = ?,
-             is_active = ?,
-             tags = ?
-         WHERE id = ?`,
+         SET name = $1,
+             category_id = $2,
+             description = $3,
+             regular_price = $4,
+             discounted_price = $5,
+             is_recommended = $6,
+             is_bestseller = $7,
+             is_new_arrival = $8,
+             is_out_of_stock = $9,
+             is_active = $10,
+             tags = $11
+         WHERE id = $12`,
         [
           updatedName,
           targetCategoryId,
@@ -583,23 +627,22 @@ exports.updateProduct = async (req, res, next) => {
           outOfStockVal,
           activeVal,
           tags !== undefined ? tags : current.tags,
-          id
+          productId
         ]
       );
 
-      // If valid images are supplied, replace product images
       if (validImages && validImages.length > 0) {
-        await conn.execute('DELETE FROM product_images WHERE product_id = ?', [id]);
+        await conn.query('DELETE FROM product_images WHERE product_id = $1', [productId]);
         for (let i = 0; i < validImages.length; i++) {
-          await conn.execute(
-            'INSERT INTO product_images (product_id, image_url, image_order) VALUES (?, ?, ?)',
-            [id, validImages[i], i + 1]
+          await conn.query(
+            'INSERT INTO product_images (product_id, image_url, image_order) VALUES ($1, $2, $3)',
+            [productId, validImages[i], i + 1]
           );
         }
       }
     });
 
-    await logAdminAction(req.admin.id, 'PRODUCT_UPDATED', 'PRODUCT', id, { name: updatedName });
+    await logAdminAction(req.admin.id, 'PRODUCT_UPDATED', 'PRODUCT', productId, { name: updatedName });
 
     return res.status(200).json({
       success: true,
@@ -613,29 +656,24 @@ exports.updateProduct = async (req, res, next) => {
 // 4. Admin: Permanently delete product
 exports.deleteProduct = async (req, res, next) => {
   try {
-    const { id } = req.params;
+    const productId = parseInt(req.params.id, 10);
+    if (Number.isNaN(productId) || productId <= 0) {
+      return res.status(404).json({ success: false, message: 'Product not found' });
+    }
 
-    const existing = await db.query('SELECT name FROM products WHERE id = ?', [id]);
+    const existing = await db.query('SELECT name FROM products WHERE id = $1', [productId]);
     if (existing.length === 0) {
       return res.status(404).json({ success: false, message: 'Product not found' });
     }
 
-    // Permanently remove product and resolve foreign key dependencies
     await db.withTransaction(async (conn) => {
-      // 1. Unlink product from order_items so historical orders remain intact without FK conflicts
-      await conn.execute('UPDATE order_items SET product_id = NULL WHERE product_id = ?', [id]);
-
-      // 2. Remove product images
-      await conn.execute('DELETE FROM product_images WHERE product_id = ?', [id]);
-
-      // 3. Remove reviews for this product
-      await conn.execute('DELETE FROM reviews WHERE product_id = ?', [id]);
-
-      // 4. Permanently delete the product record from products table
-      await conn.execute('DELETE FROM products WHERE id = ?', [id]);
+      await conn.query('UPDATE order_items SET product_id = NULL WHERE product_id = $1', [productId]);
+      await conn.query('DELETE FROM product_images WHERE product_id = $1', [productId]);
+      await conn.query('DELETE FROM reviews WHERE product_id = $1', [productId]);
+      await conn.query('DELETE FROM products WHERE id = $1', [productId]);
     });
 
-    await logAdminAction(req.admin.id, 'PRODUCT_DELETED', 'PRODUCT', id, { name: existing[0].name });
+    await logAdminAction(req.admin.id, 'PRODUCT_DELETED', 'PRODUCT', productId, { name: existing[0].name });
 
     return res.status(200).json({
       success: true,
@@ -649,7 +687,11 @@ exports.deleteProduct = async (req, res, next) => {
 // 5. Admin: Quick toggle status (Out of stock, recommended, bestseller, active)
 exports.toggleProductFlag = async (req, res, next) => {
   try {
-    const { id } = req.params;
+    const productId = parseInt(req.params.id, 10);
+    if (Number.isNaN(productId) || productId <= 0) {
+      return res.status(404).json({ success: false, message: 'Product not found' });
+    }
+
     const { field, value } = req.body;
 
     const allowedFields = ['is_out_of_stock', 'is_recommended', 'is_bestseller', 'is_new_arrival', 'is_active'];
@@ -657,21 +699,21 @@ exports.toggleProductFlag = async (req, res, next) => {
       return res.status(400).json({ success: false, message: 'Invalid toggle field' });
     }
 
-    const existing = await db.query('SELECT id FROM products WHERE id = ?', [id]);
+    const existing = await db.query('SELECT id FROM products WHERE id = $1', [productId]);
     if (existing.length === 0) {
       return res.status(404).json({ success: false, message: 'Product not found' });
     }
 
-    const boolVal = value ? 1 : 0;
-    await db.query(`UPDATE products SET ${field} = ? WHERE id = ?`, [boolVal, id]);
+    const boolVal = Boolean(value);
+    await db.query(`UPDATE products SET ${field} = $1 WHERE id = $2`, [boolVal, productId]);
 
-    await logAdminAction(req.admin.id, 'PRODUCT_FLAG_TOGGLED', 'PRODUCT', id, { field, value: boolVal });
+    await logAdminAction(req.admin.id, 'PRODUCT_FLAG_TOGGLED', 'PRODUCT', productId, { field, value: boolVal });
 
     return res.status(200).json({
       success: true,
       message: `Product ${field} updated successfully`,
       field,
-      value: Boolean(boolVal)
+      value: boolVal
     });
   } catch (error) {
     next(error);
@@ -681,8 +723,12 @@ exports.toggleProductFlag = async (req, res, next) => {
 // 6. Admin: Get all images for a specific product
 exports.getProductImages = async (req, res, next) => {
   try {
-    const { id } = req.params;
-    const existing = await db.query('SELECT id, name, sku FROM products WHERE id = ?', [id]);
+    const productId = parseInt(req.params.id, 10);
+    if (Number.isNaN(productId) || productId <= 0) {
+      return res.status(404).json({ success: false, message: 'Product not found' });
+    }
+
+    const existing = await db.query('SELECT id, name, sku FROM products WHERE id = $1', [productId]);
     if (existing.length === 0) {
       return res.status(404).json({ success: false, message: 'Product not found' });
     }
@@ -690,9 +736,9 @@ exports.getProductImages = async (req, res, next) => {
     const images = await db.query(
       `SELECT id, product_id, image_url, image_order, created_at
        FROM product_images
-       WHERE product_id = ?
+       WHERE product_id = $1
        ORDER BY image_order ASC, id ASC`,
-      [id]
+      [productId]
     );
 
     const formattedImages = images.map((img, idx) => ({
@@ -714,7 +760,11 @@ exports.getProductImages = async (req, res, next) => {
 // 7. Admin: Add an image to a product
 exports.addProductImage = async (req, res, next) => {
   try {
-    const { id } = req.params;
+    const productId = parseInt(req.params.id, 10);
+    if (Number.isNaN(productId) || productId <= 0) {
+      return res.status(404).json({ success: false, message: 'Product not found' });
+    }
+
     const { image_url } = req.body;
 
     if (!image_url || typeof image_url !== 'string' || !image_url.trim()) {
@@ -730,32 +780,32 @@ exports.addProductImage = async (req, res, next) => {
       return res.status(400).json({ success: false, message: 'Image URL must start with http:// or https:// or /' });
     }
 
-    const existing = await db.query('SELECT id, name FROM products WHERE id = ?', [id]);
+    const existing = await db.query('SELECT id, name FROM products WHERE id = $1', [productId]);
     if (existing.length === 0) {
       return res.status(404).json({ success: false, message: 'Product not found' });
     }
 
-    // Check maximum images limit (10 images per product)
-    const countRows = await db.query('SELECT COUNT(*) as total FROM product_images WHERE product_id = ?', [id]);
+    const countRows = await db.query('SELECT COUNT(*) AS total FROM product_images WHERE product_id = $1', [productId]);
     if (countRows[0].total >= 10) {
       return res.status(400).json({ success: false, message: 'Product already has the maximum of 10 images' });
     }
 
-    // Determine next order
     const maxOrderRows = await db.query(
-      'SELECT COALESCE(MAX(image_order), 0) as max_order FROM product_images WHERE product_id = ?',
-      [id]
+      'SELECT COALESCE(MAX(image_order), 0) AS max_order FROM product_images WHERE product_id = $1',
+      [productId]
     );
     const nextOrder = (maxOrderRows[0]?.max_order || 0) + 1;
 
-    const result = await db.query(
-      'INSERT INTO product_images (product_id, image_url, image_order) VALUES (?, ?, ?)',
-      [id, trimmedUrl, nextOrder]
+    const inserted = await db.query(
+      'INSERT INTO product_images (product_id, image_url, image_order) VALUES ($1, $2, $3) RETURNING id',
+      [productId, trimmedUrl, nextOrder]
     );
 
-    await logAdminAction(req.admin.id, 'PRODUCT_IMAGE_ADDED', 'PRODUCT', id, {
+    const imageId = inserted[0].id;
+
+    await logAdminAction(req.admin.id, 'PRODUCT_IMAGE_ADDED', 'PRODUCT', productId, {
       product_name: existing[0].name,
-      image_id: result.insertId,
+      image_id: imageId,
       image_url: trimmedUrl
     });
 
@@ -763,8 +813,8 @@ exports.addProductImage = async (req, res, next) => {
       success: true,
       message: 'Product image added successfully',
       image: {
-        id: result.insertId,
-        product_id: parseInt(id, 10),
+        id: imageId,
+        product_id: productId,
         image_url: trimmedUrl,
         image_order: nextOrder,
         is_primary: countRows[0].total === 0
@@ -778,10 +828,14 @@ exports.addProductImage = async (req, res, next) => {
 // 8. Admin: Delete an individual product image without deleting the product
 exports.deleteProductImage = async (req, res, next) => {
   try {
-    const { productId, imageId } = req.params;
+    const productId = parseInt(req.params.productId, 10);
+    const imageId = parseInt(req.params.imageId, 10);
+    if (Number.isNaN(productId) || Number.isNaN(imageId) || productId <= 0 || imageId <= 0) {
+      return res.status(404).json({ success: false, message: 'Product image not found' });
+    }
 
     const existing = await db.query(
-      'SELECT id, product_id, image_url FROM product_images WHERE id = ? AND product_id = ?',
+      'SELECT id, product_id, image_url FROM product_images WHERE id = $1 AND product_id = $2',
       [imageId, productId]
     );
 
@@ -790,16 +844,14 @@ exports.deleteProductImage = async (req, res, next) => {
     }
 
     await db.withTransaction(async (conn) => {
-      // 1. Delete ONLY the target image row from product_images
-      await conn.execute('DELETE FROM product_images WHERE id = ? AND product_id = ?', [imageId, productId]);
+      await conn.query('DELETE FROM product_images WHERE id = $1 AND product_id = $2', [imageId, productId]);
 
-      // 2. Re-normalize remaining images order to 1, 2, 3...
-      const [remaining] = await conn.execute(
-        'SELECT id FROM product_images WHERE product_id = ? ORDER BY image_order ASC, id ASC',
+      const { rows: remaining } = await conn.query(
+        'SELECT id FROM product_images WHERE product_id = $1 ORDER BY image_order ASC, id ASC',
         [productId]
       );
       for (let i = 0; i < remaining.length; i++) {
-        await conn.execute('UPDATE product_images SET image_order = ? WHERE id = ?', [i + 1, remaining[i].id]);
+        await conn.query('UPDATE product_images SET image_order = $1 WHERE id = $2', [i + 1, remaining[i].id]);
       }
     });
 
@@ -820,10 +872,14 @@ exports.deleteProductImage = async (req, res, next) => {
 // 9. Admin: Set an image as the main / primary image
 exports.setPrimaryProductImage = async (req, res, next) => {
   try {
-    const { productId, imageId } = req.params;
+    const productId = parseInt(req.params.productId, 10);
+    const imageId = parseInt(req.params.imageId, 10);
+    if (Number.isNaN(productId) || Number.isNaN(imageId) || productId <= 0 || imageId <= 0) {
+      return res.status(404).json({ success: false, message: 'Product image not found' });
+    }
 
     const existing = await db.query(
-      'SELECT id, product_id, image_url FROM product_images WHERE id = ? AND product_id = ?',
+      'SELECT id, product_id, image_url FROM product_images WHERE id = $1 AND product_id = $2',
       [imageId, productId]
     );
 
@@ -832,21 +888,18 @@ exports.setPrimaryProductImage = async (req, res, next) => {
     }
 
     await db.withTransaction(async (conn) => {
-      // Fetch all images for this product currently ordered
-      const [allImgs] = await conn.execute(
-        'SELECT id FROM product_images WHERE product_id = ? ORDER BY image_order ASC, id ASC',
+      const { rows: allImgs } = await conn.query(
+        'SELECT id FROM product_images WHERE product_id = $1 ORDER BY image_order ASC, id ASC',
         [productId]
       );
 
-      // Target image becomes first (order 1), others follow in relative sequence
-      const targetId = parseInt(imageId, 10);
       const reorderedIds = [
-        targetId,
-        ...allImgs.map((img) => img.id).filter((imgId) => imgId !== targetId)
+        imageId,
+        ...allImgs.map((img) => img.id).filter((imgId) => imgId !== imageId)
       ];
 
       for (let i = 0; i < reorderedIds.length; i++) {
-        await conn.execute('UPDATE product_images SET image_order = ? WHERE id = ?', [i + 1, reorderedIds[i]]);
+        await conn.query('UPDATE product_images SET image_order = $1 WHERE id = $2', [i + 1, reorderedIds[i]]);
       }
     });
 
@@ -867,7 +920,11 @@ exports.setPrimaryProductImage = async (req, res, next) => {
 // 10. Admin: Reorder multiple product images
 exports.reorderProductImages = async (req, res, next) => {
   try {
-    const { productId } = req.params;
+    const productId = parseInt(req.params.productId, 10);
+    if (Number.isNaN(productId) || productId <= 0) {
+      return res.status(404).json({ success: false, message: 'Product not found' });
+    }
+
     const { imageIds } = req.body;
 
     if (!Array.isArray(imageIds) || imageIds.length === 0) {
@@ -875,7 +932,7 @@ exports.reorderProductImages = async (req, res, next) => {
     }
 
     const currentImgs = await db.query(
-      'SELECT id FROM product_images WHERE product_id = ?',
+      'SELECT id FROM product_images WHERE product_id = $1',
       [productId]
     );
 
@@ -888,9 +945,9 @@ exports.reorderProductImages = async (req, res, next) => {
 
     await db.withTransaction(async (conn) => {
       for (let i = 0; i < imageIds.length; i++) {
-        await conn.execute('UPDATE product_images SET image_order = ? WHERE id = ? AND product_id = ?', [
+        await conn.query('UPDATE product_images SET image_order = $1 WHERE id = $2 AND product_id = $3', [
           i + 1,
-          imageIds[i],
+          parseInt(imageIds[i], 10),
           productId
         ]);
       }

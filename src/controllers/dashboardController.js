@@ -8,43 +8,43 @@ exports.getDashboardStats = async (req, res, next) => {
     const params = [];
 
     if (date_filter === 'today') {
-      dateWhereOrders += ` AND DATE(created_at) = CURDATE()`;
+      dateWhereOrders += ` AND created_at::date = CURRENT_DATE`;
     } else if (date_filter === '7days') {
-      dateWhereOrders += ` AND created_at >= NOW() - INTERVAL 7 DAY`;
+      dateWhereOrders += ` AND created_at >= NOW() - INTERVAL '7 days'`;
     } else if (date_filter === '30days') {
-      dateWhereOrders += ` AND created_at >= NOW() - INTERVAL 30 DAY`;
+      dateWhereOrders += ` AND created_at >= NOW() - INTERVAL '30 days'`;
     } else if (date_filter === 'this_month') {
-      dateWhereOrders += ` AND MONTH(created_at) = MONTH(CURRENT_DATE()) AND YEAR(created_at) = YEAR(CURRENT_DATE())`;
+      dateWhereOrders += ` AND EXTRACT(MONTH FROM created_at) = EXTRACT(MONTH FROM CURRENT_DATE) AND EXTRACT(YEAR FROM created_at) = EXTRACT(YEAR FROM CURRENT_DATE)`;
     } else if (date_filter === 'custom' && start_date && end_date) {
-      dateWhereOrders += ` AND created_at BETWEEN ? AND ?`;
+      dateWhereOrders += ` AND created_at BETWEEN $1 AND $2`;
       params.push(start_date, end_date);
     }
 
     // 1. Product stats
     const prodRows = await db.query(
-      `SELECT 
-        COUNT(*) as total_products,
-        SUM(CASE WHEN is_active = 1 THEN 1 ELSE 0 END) as active_products,
-        SUM(CASE WHEN is_out_of_stock = 1 THEN 1 ELSE 0 END) as out_of_stock_products,
-        0 as deleted_products
+      `SELECT
+        COUNT(*) AS total_products,
+        COALESCE(SUM(CASE WHEN is_active = TRUE THEN 1 ELSE 0 END), 0) AS active_products,
+        COALESCE(SUM(CASE WHEN is_out_of_stock = TRUE THEN 1 ELSE 0 END), 0) AS out_of_stock_products,
+        0 AS deleted_products
        FROM products`
     );
     const prodStats = prodRows[0] || {};
 
     // 2. Customer count
-    const custRows = await db.query(`SELECT COUNT(*) as total_customers FROM customers`);
+    const custRows = await db.query(`SELECT COUNT(*) AS total_customers FROM customers`);
     const custStats = custRows[0] || {};
 
     // 3. Order counts & revenue (strictly paid non-deleted orders)
     const orderRows = await db.query(
-      `SELECT 
-        COUNT(CASE WHEN payment_status = 'PAID' THEN 1 END) as total_orders,
-        SUM(CASE WHEN payment_status = 'PAID' AND is_shipped = 0 AND is_delivered = 0 THEN 1 ELSE 0 END) as pending_orders,
-        SUM(CASE WHEN payment_status = 'PAID' AND is_shipped = 1 AND is_delivered = 0 THEN 1 ELSE 0 END) as shipped_orders,
-        SUM(CASE WHEN payment_status = 'PAID' AND is_delivered = 1 THEN 1 ELSE 0 END) as delivered_orders,
-        COALESCE(SUM(CASE WHEN payment_status = 'PAID' THEN total_amount ELSE 0 END), 0) as total_revenue,
-        COALESCE(SUM(CASE WHEN payment_status = 'PAID' AND is_delivered = 1 THEN total_amount ELSE 0 END), 0) as delivered_revenue,
-        COALESCE(SUM(CASE WHEN payment_status = 'PAID' AND is_delivered = 0 THEN total_amount ELSE 0 END), 0) as pending_revenue
+      `SELECT
+        COUNT(CASE WHEN payment_status = 'PAID' THEN 1 END) AS total_orders,
+        COALESCE(SUM(CASE WHEN payment_status = 'PAID' AND is_shipped = FALSE AND is_delivered = FALSE THEN 1 ELSE 0 END), 0) AS pending_orders,
+        COALESCE(SUM(CASE WHEN payment_status = 'PAID' AND is_shipped = TRUE AND is_delivered = FALSE THEN 1 ELSE 0 END), 0) AS shipped_orders,
+        COALESCE(SUM(CASE WHEN payment_status = 'PAID' AND is_delivered = TRUE THEN 1 ELSE 0 END), 0) AS delivered_orders,
+        COALESCE(SUM(CASE WHEN payment_status = 'PAID' THEN total_amount ELSE 0 END), 0) AS total_revenue,
+        COALESCE(SUM(CASE WHEN payment_status = 'PAID' AND is_delivered = TRUE THEN total_amount ELSE 0 END), 0) AS delivered_revenue,
+        COALESCE(SUM(CASE WHEN payment_status = 'PAID' AND is_delivered = FALSE THEN total_amount ELSE 0 END), 0) AS pending_revenue
        FROM orders
        ${dateWhereOrders}`,
       params
@@ -53,22 +53,25 @@ exports.getDashboardStats = async (req, res, next) => {
 
     // 4. Deleted orders count
     const deletedRows = await db.query(
-      `SELECT COUNT(*) as deleted_orders FROM orders WHERE deleted_at IS NOT NULL`
+      `SELECT COUNT(*) AS deleted_orders FROM orders WHERE deleted_at IS NOT NULL`
     );
     const deletedOrdersStats = deletedRows[0] || {};
 
-    // 5. Today's and This Month's Revenue (always calculated for reference)
+    // 5. Today's and This Month's Revenue
     const todayRevRows = await db.query(
-      `SELECT COALESCE(SUM(total_amount), 0) as today_rev 
-       FROM orders 
-       WHERE deleted_at IS NULL AND payment_status = 'PAID' AND DATE(created_at) = CURDATE()`
+      `SELECT COALESCE(SUM(total_amount), 0) AS today_rev
+       FROM orders
+       WHERE deleted_at IS NULL AND payment_status = 'PAID' AND created_at::date = CURRENT_DATE`
     );
     const todayRevenue = todayRevRows[0] || {};
 
     const monthRevRows = await db.query(
-      `SELECT COALESCE(SUM(total_amount), 0) as month_rev 
-       FROM orders 
-       WHERE deleted_at IS NULL AND payment_status = 'PAID' AND MONTH(created_at) = MONTH(CURRENT_DATE()) AND YEAR(created_at) = YEAR(CURRENT_DATE())`
+      `SELECT COALESCE(SUM(total_amount), 0) AS month_rev
+       FROM orders
+       WHERE deleted_at IS NULL
+         AND payment_status = 'PAID'
+         AND EXTRACT(MONTH FROM created_at) = EXTRACT(MONTH FROM CURRENT_DATE)
+         AND EXTRACT(YEAR FROM created_at) = EXTRACT(YEAR FROM CURRENT_DATE)`
     );
     const thisMonthRevenue = monthRevRows[0] || {};
 

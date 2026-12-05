@@ -1,49 +1,38 @@
 const fs = require('fs');
 const path = require('path');
-const mysql = require('mysql2/promise');
-const config = require('../config/env');
+const { getPool } = require('../config/db');
 
 async function initializeDatabase() {
-  console.log('🔄 Connecting to MySQL server to initialize database...');
-  console.log(`   Host: ${config.db.host}:${config.db.port} | User: ${config.db.user} | Database: ${config.db.database}`);
+  console.log('🔄 Connecting to Supabase PostgreSQL to initialize database...');
 
-  let connection;
+  const pool = getPool();
+  const client = await pool.connect();
+
   try {
-    // Connect without database first to ensure database exists
-    connection = await mysql.createConnection({
-      host: config.db.host,
-      port: config.db.port,
-      user: config.db.user,
-      password: config.db.password,
-      multipleStatements: true
-    });
-
-    console.log('✅ Connected to MySQL server.');
-
-    const schemaPath = path.resolve(__dirname, '../../../database/schema.sql');
-    const seedPath = path.resolve(__dirname, '../../../database/seed.sql');
+    const schemaPath = path.resolve(__dirname, '../../../finalmigration/schema.sql');
+    const seedPath = path.resolve(__dirname, '../../../finalmigration/seed.sql');
 
     if (!fs.existsSync(schemaPath) || !fs.existsSync(seedPath)) {
       throw new Error(`Schema or seed file not found at ${schemaPath}`);
     }
 
-    console.log('📄 Executing database/schema.sql...');
+    console.log('📄 Executing finalmigration/schema.sql...');
     const schemaSql = fs.readFileSync(schemaPath, 'utf8');
-    await connection.query(schemaSql);
-    console.log('✅ Database schema created successfully.');
+    await client.query(schemaSql);
+    console.log('✅ PostgreSQL schema, triggers, views, and RLS policies created successfully.');
 
-    console.log('🌱 Executing database/seed.sql...');
+    console.log('🌱 Executing finalmigration/seed.sql...');
     const seedSql = fs.readFileSync(seedPath, 'utf8');
-    await connection.query(seedSql);
-    console.log('✅ Database seeded successfully with 26 initial products, admin account, categories, and settings.');
+    await client.query(seedSql);
+    console.log('✅ Database seeded successfully with 6 categories, 26 products, 61 images, and site settings.');
 
-    await connection.end();
-    console.log('🎉 Database initialization complete!');
-    process.exit(0);
+    console.log('🎉 Supabase PostgreSQL initialization complete!');
   } catch (error) {
     console.error('❌ Failed to initialize database:', error.message);
-    if (connection) await connection.end();
-    process.exit(1);
+    process.exitCode = 1;
+  } finally {
+    client.release();
+    await pool.end();
   }
 }
 

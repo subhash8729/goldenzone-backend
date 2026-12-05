@@ -9,7 +9,7 @@ async function logAdminAction(adminId, action, targetType, targetId, metadata = 
   try {
     await db.query(
       `INSERT INTO admin_audit_logs (admin_id, action, target_type, target_id, metadata)
-       VALUES (?, ?, ?, ?, ?)`,
+       VALUES ($1, $2, $3, $4, $5::jsonb)`,
       [adminId, action, targetType, String(targetId || ''), JSON.stringify(metadata)]
     );
   } catch (err) {
@@ -21,7 +21,6 @@ async function logAdminAction(adminId, action, targetType, targetId, metadata = 
 // CUSTOMER AUTHENTICATION
 // ----------------------------------------------------
 
-// 1. Send OTP to customer
 exports.sendCustomerOtp = async (req, res, next) => {
   try {
     const { mobile_number } = req.body;
@@ -48,7 +47,6 @@ exports.sendCustomerOtp = async (req, res, next) => {
   }
 };
 
-// 2. Verify OTP for customer
 exports.verifyCustomerOtp = async (req, res, next) => {
   try {
     const { mobile_number, otp } = req.body;
@@ -62,25 +60,21 @@ exports.verifyCustomerOtp = async (req, res, next) => {
       return res.status(400).json({ success: false, message: verifyResult.message });
     }
 
-    // Check if customer exists in DB
-    let customers = await db.query('SELECT * FROM customers WHERE mobile_number = ?', [cleanMobile]);
+    const customers = await db.query('SELECT * FROM customers WHERE mobile_number = $1', [cleanMobile]);
     let isNewUser = false;
     let customer = null;
 
     if (customers.length === 0) {
       isNewUser = true;
-      const insertResult = await db.query(
-        `INSERT INTO customers (mobile_number, full_name) VALUES (?, 'Not Named')`,
+      const inserted = await db.query(
+        `INSERT INTO customers (mobile_number, full_name) VALUES ($1, 'Not Named') RETURNING *`,
         [cleanMobile]
       );
-      const newId = insertResult.insertId;
-      const newCustomers = await db.query('SELECT * FROM customers WHERE id = ?', [newId]);
-      customer = newCustomers[0];
+      customer = inserted[0];
     } else {
       customer = customers[0];
     }
 
-    // Generate JWT
     const token = jwt.sign(
       { id: customer.id, mobile: customer.mobile_number, isAdmin: false },
       config.jwtSecret,
@@ -110,7 +104,6 @@ exports.verifyCustomerOtp = async (req, res, next) => {
   }
 };
 
-// 3. Update customer profile details
 exports.updateCustomerProfile = async (req, res, next) => {
   try {
     const customerId = req.user.id;
@@ -127,17 +120,18 @@ exports.updateCustomerProfile = async (req, res, next) => {
 
     const assignedName = (full_name && full_name.trim()) ? full_name.trim() : 'Not Named';
 
-    await db.query(
+    const updated = await db.query(
       `UPDATE customers
-       SET full_name = ?,
-           secondary_mobile = ?,
-           address = ?,
-           state = ?,
-           district = ?,
-           city = ?,
-           village = ?,
-           pincode = ?
-       WHERE id = ?`,
+       SET full_name = $1,
+           secondary_mobile = $2,
+           address = $3,
+           state = $4,
+           district = $5,
+           city = $6,
+           village = $7,
+           pincode = $8
+       WHERE id = $9
+       RETURNING *`,
       [
         assignedName,
         secondary_mobile || null,
@@ -151,8 +145,6 @@ exports.updateCustomerProfile = async (req, res, next) => {
       ]
     );
 
-    const updated = await db.query('SELECT * FROM customers WHERE id = ?', [customerId]);
-
     return res.status(200).json({
       success: true,
       message: 'Profile updated successfully',
@@ -163,7 +155,6 @@ exports.updateCustomerProfile = async (req, res, next) => {
   }
 };
 
-// 4. Get current customer profile
 exports.getCustomerProfile = async (req, res, next) => {
   try {
     const customer = req.user;
@@ -180,7 +171,6 @@ exports.getCustomerProfile = async (req, res, next) => {
 // ADMIN AUTHENTICATION
 // ----------------------------------------------------
 
-// 1. Send OTP to registered active admin mobile
 exports.adminSendOtp = async (req, res, next) => {
   try {
     const { mobile_number } = req.body;
@@ -193,8 +183,7 @@ exports.adminSendOtp = async (req, res, next) => {
       return res.status(400).json({ success: false, message: 'Please provide a valid 10-digit mobile number' });
     }
 
-    // Check if mobile belongs to an administrator
-    const admins = await db.query('SELECT id, mobile_number FROM admins WHERE mobile_number = ?', [cleanMobile]);
+    const admins = await db.query('SELECT id, mobile_number FROM admins WHERE mobile_number = $1', [cleanMobile]);
     if (admins.length === 0) {
       return res.status(401).json({ success: false, message: 'Unauthorized: Invalid administrator credentials.' });
     }
@@ -212,7 +201,6 @@ exports.adminSendOtp = async (req, res, next) => {
   }
 };
 
-// 2. Admin login: Mobile + OTP + Password
 exports.adminLogin = async (req, res, next) => {
   try {
     const { mobile_number, password, otp } = req.body;
@@ -231,27 +219,23 @@ exports.adminLogin = async (req, res, next) => {
       });
     }
 
-    // 1. Check admin existence
-    const admins = await db.query('SELECT * FROM admins WHERE mobile_number = ?', [cleanMobile]);
+    const admins = await db.query('SELECT * FROM admins WHERE mobile_number = $1', [cleanMobile]);
     if (admins.length === 0) {
       return res.status(401).json({ success: false, message: 'Unauthorized: Invalid administrator credentials.' });
     }
 
     const admin = admins[0];
 
-    // 2. Verify Password Hash using non-blocking async bcrypt before consuming OTP
     const isPasswordValid = await bcrypt.compare(String(password), admin.password_hash);
     if (!isPasswordValid) {
-      return res.status(401).json({ success: false, message: 'Unauthorized: Invalid administrator credentials. -password' });
+      return res.status(401).json({ success: false, message: 'Unauthorized: Invalid administrator credentials.' });
     }
 
-    // 3. Verify OTP cryptographically
     const verifyResult = await otpService.verifyOtp(cleanMobile, String(otp));
     if (!verifyResult.success) {
       return res.status(401).json({ success: false, message: verifyResult.message || 'Invalid or expired OTP code.' });
     }
 
-    // 4. Generate Admin JWT Token (24h expiry)
     const token = jwt.sign(
       { id: admin.id, mobile: admin.mobile_number, isAdmin: true },
       config.jwtSecret,
@@ -275,7 +259,6 @@ exports.adminLogin = async (req, res, next) => {
   }
 };
 
-// 3. Admin change password
 exports.adminChangePassword = async (req, res, next) => {
   try {
     const adminId = req.admin.id;
@@ -289,7 +272,7 @@ exports.adminChangePassword = async (req, res, next) => {
       return res.status(400).json({ success: false, message: 'New password must be at least 6 characters long' });
     }
 
-    const admins = await db.query('SELECT * FROM admins WHERE id = ?', [adminId]);
+    const admins = await db.query('SELECT * FROM admins WHERE id = $1', [adminId]);
     if (admins.length === 0) {
       return res.status(404).json({ success: false, message: 'Admin account not found' });
     }
@@ -301,7 +284,7 @@ exports.adminChangePassword = async (req, res, next) => {
     }
 
     const newHash = await bcrypt.hash(String(new_password), 10);
-    await db.query('UPDATE admins SET password_hash = ? WHERE id = ?', [newHash, adminId]);
+    await db.query('UPDATE admins SET password_hash = $1 WHERE id = $2', [newHash, adminId]);
 
     await logAdminAction(adminId, 'PASSWORD_CHANGED', 'ADMIN', adminId);
 
@@ -314,7 +297,6 @@ exports.adminChangePassword = async (req, res, next) => {
   }
 };
 
-// 3. Get admin profile
 exports.getAdminProfile = async (req, res, next) => {
   try {
     const admin = req.admin;

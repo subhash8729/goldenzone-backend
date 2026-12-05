@@ -99,7 +99,7 @@ async function runProductDeletionTest() {
     console.log(`✓ [Step 1] Created product ID ${productId} (SKU: ${testSku}, Slug: ${testSlug})`);
 
     // Verify images exist in DB
-    const initialImages = await db.query('SELECT * FROM product_images WHERE product_id = ?', [productId]);
+    const initialImages = await db.query('SELECT * FROM product_images WHERE product_id = $1', [productId]);
     if (initialImages.length !== 2) {
       throw new Error(`Expected 2 images for product, found ${initialImages.length}`);
     }
@@ -107,11 +107,11 @@ async function runProductDeletionTest() {
 
     // 2. Insert a review for this product
     await db.query(
-      `INSERT INTO reviews (product_id, customer_name, rating, review_text) 
-       VALUES (?, 'Test Reviewer', 5, 'Exceptional shine and quality.')`,
+      `INSERT INTO reviews (product_id, customer_name, rating, review_text)
+       VALUES ($1, 'Test Reviewer', 5, 'Exceptional shine and quality.')`,
       [productId]
     );
-    const initialReviews = await db.query('SELECT * FROM reviews WHERE product_id = ?', [productId]);
+    const initialReviews = await db.query('SELECT * FROM reviews WHERE product_id = $1', [productId]);
     if (initialReviews.length !== 1) {
       throw new Error('Failed to create review for product');
     }
@@ -121,24 +121,27 @@ async function runProductDeletionTest() {
     const custRes = await db.query(
       `INSERT INTO customers (mobile_number, full_name, address, state, district, pincode)
        VALUES ('9988776655', 'Deletion Flow Tester', '456 Royal Lane', 'Rajasthan', 'Jaipur', '302002')
-       ON DUPLICATE KEY UPDATE full_name = VALUES(full_name)`
+       ON CONFLICT (mobile_number) DO UPDATE SET full_name = EXCLUDED.full_name
+       RETURNING id`
     );
-    const custId = custRes.insertId || (await db.query("SELECT id FROM customers WHERE mobile_number = '9988776655'"))[0].id;
+    const custId = custRes[0].id;
 
     const orderNum = `GZ-DEL-${Date.now().toString().slice(-6)}`;
     const orderRes = await db.query(
       `INSERT INTO orders (order_number, user_id, full_name, primary_mobile, address, state, district, pincode, subtotal, total_amount, payment_mode, payment_status)
-       VALUES (?, ?, 'Deletion Flow Tester', '9988776655', '456 Royal Lane', 'Rajasthan', 'Jaipur', '302002', 2499.00, 2499.00, 'ONLINE', 'PAID')`,
+       VALUES ($1, $2, 'Deletion Flow Tester', '9988776655', '456 Royal Lane', 'Rajasthan', 'Jaipur', '302002', 2499.00, 2499.00, 'ONLINE', 'PAID')
+       RETURNING id`,
       [orderNum, custId]
     );
-    const orderId = orderRes.insertId;
+    const orderId = orderRes[0].id;
 
     const orderItemRes = await db.query(
       `INSERT INTO order_items (order_id, product_id, product_name, product_sku, product_image, unit_price, quantity, subtotal_price)
-       VALUES (?, ?, 'Permanent Delete Test Necklace', ?, 'https://example.com/del-test-1.jpg', 2499.00, 1, 2499.00)`,
+       VALUES ($1, $2, 'Permanent Delete Test Necklace', $3, 'https://example.com/del-test-1.jpg', 2499.00, 1, 2499.00)
+       RETURNING id`,
       [orderId, productId, testSku]
     );
-    const orderItemId = orderItemRes.insertId;
+    const orderItemId = orderItemRes[0].id;
     console.log(`✓ [Step 4] Created Order ID ${orderId} with Order Item ID ${orderItemId} referencing Product ID ${productId}`);
 
     // 4. Now execute DELETE product via Admin endpoint
@@ -154,28 +157,28 @@ async function runProductDeletionTest() {
     console.log('✓ [Step 5] Admin product delete endpoint returned HTTP 200 Success.');
 
     // 5. Verify product row is permanently removed from products table
-    const prodInDb = await db.query('SELECT * FROM products WHERE id = ?', [productId]);
+    const prodInDb = await db.query('SELECT * FROM products WHERE id = $1', [productId]);
     if (prodInDb.length > 0) {
       throw new Error('FAIL: Product still exists in products table!');
     }
     console.log('✓ [Step 6] PASS: Product row permanently removed from products table (0 rows in DB).');
 
     // 6. Verify product_images are removed
-    const imagesInDb = await db.query('SELECT * FROM product_images WHERE product_id = ?', [productId]);
+    const imagesInDb = await db.query('SELECT * FROM product_images WHERE product_id = $1', [productId]);
     if (imagesInDb.length > 0) {
       throw new Error('FAIL: Product images still exist in product_images table!');
     }
     console.log('✓ [Step 7] PASS: Product images permanently removed.');
 
     // 7. Verify reviews are removed
-    const reviewsInDb = await db.query('SELECT * FROM reviews WHERE product_id = ?', [productId]);
+    const reviewsInDb = await db.query('SELECT * FROM reviews WHERE product_id = $1', [productId]);
     if (reviewsInDb.length > 0) {
       throw new Error('FAIL: Reviews still exist in reviews table!');
     }
     console.log('✓ [Step 8] PASS: Product reviews permanently removed.');
 
     // 8. Verify order and order_item still exist and product_id is NULL (unlinked without FK conflict)
-    const [orderItemAfter] = await db.query('SELECT * FROM order_items WHERE id = ?', [orderItemId]);
+    const [orderItemAfter] = await db.query('SELECT * FROM order_items WHERE id = $1', [orderItemId]);
     if (!orderItemAfter) {
       throw new Error('FAIL: Order item was deleted! Historical order data must be preserved.');
     }
@@ -222,9 +225,9 @@ async function runProductDeletionTest() {
     console.log('✓ [Step 11] PASS: Deleting already-deleted product returns HTTP 404 cleanly.');
 
     // Clean up test order & customer
-    await db.query('DELETE FROM order_items WHERE id = ?', [orderItemId]);
-    await db.query('DELETE FROM orders WHERE id = ?', [orderId]);
-    await db.query('DELETE FROM customers WHERE id = ?', [custId]);
+    await db.query('DELETE FROM order_items WHERE id = $1', [orderItemId]);
+    await db.query('DELETE FROM orders WHERE id = $1', [orderId]);
+    await db.query('DELETE FROM customers WHERE id = $1', [custId]);
 
     console.log('\n====================================================');
     console.log('🎉 ALL PRODUCT DELETION & FK RESOLUTION TESTS PASSED!');

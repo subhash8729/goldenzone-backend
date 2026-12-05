@@ -22,7 +22,7 @@ async function runTests() {
     console.log('\n[Test 2] Checking active products and stock levels...');
     const products = await query('SELECT id, name, regular_price, discounted_price, is_out_of_stock, is_active FROM products LIMIT 3');
     if (products.length > 0) {
-      console.log(`✓ PASS: Found ${products.length} products in DB. Example: "${products[0].name}" at ₹${products[0].discounted_price} (Out of Stock: ${products[0].is_out_of_stock === 1 ? 'Yes' : 'No'})`);
+      console.log(`✓ PASS: Found ${products.length} products in DB. Example: "${products[0].name}" at ₹${products[0].discounted_price} (Out of Stock: ${products[0].is_out_of_stock ? 'Yes' : 'No'})`);
     } else {
       throw new Error('No products found in DB!');
     }

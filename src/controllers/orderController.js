@@ -3,7 +3,6 @@ const config = require('../config/env');
 const razorpayService = require('../services/razorpayService');
 const { logAdminAction } = require('./authController');
 
-// Format dynamic relative time
 function getRelativeTimeString(date) {
   const now = new Date();
   const diffSec = Math.floor((now - new Date(date)) / 1000);
@@ -20,7 +19,6 @@ function getRelativeTimeString(date) {
   return `${diffMonths} month${diffMonths > 1 ? 's' : ''} ago`;
 }
 
-// Format full readable date e.g. "18 Sep 2026, 10:45 PM"
 function formatReadableDate(date) {
   if (!date) return '';
   const d = new Date(date);
@@ -57,7 +55,6 @@ exports.createOrder = async (req, res, next) => {
       items
     } = req.body;
 
-    // Validate delivery details
     if (!full_name || !full_name.trim()) {
       return res.status(400).json({ success: false, message: 'Full name is required' });
     }
@@ -84,7 +81,6 @@ exports.createOrder = async (req, res, next) => {
       return res.status(400).json({ success: false, message: 'Your cart contains too many different items.' });
     }
 
-    // Prepare Google Maps URL if coordinates provided
     let mapsUrl = null;
     let validLat = null;
     let validLng = null;
@@ -98,33 +94,34 @@ exports.createOrder = async (req, res, next) => {
       mapsUrl = `https://www.google.com/maps?q=${validLat},${validLng}`;
     }
 
-    // Unique human-readable Order Number
     const randomPart = Math.floor(1000 + Math.random() * 9000);
     const orderNumber = `GZ-${Date.now().toString().slice(-6)}-${randomPart}`;
 
-    // Execute order creation within a MySQL transaction
+    // Execute order creation within a PostgreSQL transaction
     const orderResult = await db.withTransaction(async (conn) => {
       let subtotal = 0;
       const verifiedItems = [];
 
-      // Fetch and validate every product strictly from database (anti-tampering)
       for (const item of items) {
         const prodId = parseInt(item.product_id || item.id, 10);
         const qty = parseInt(item.quantity, 10);
 
-        if (isNaN(qty) || qty <= 0 || qty > 20) {
+        if (Number.isNaN(prodId) || prodId <= 0) {
+          throw new Error(`Product with ID ${item.product_id || item.id} not found or no longer available.`);
+        }
+        if (Number.isNaN(qty) || qty <= 0 || qty > 20) {
           throw new Error('Invalid product quantity.');
         }
 
-        const [prodRows] = await conn.execute(
+        const { rows: prodRows } = await conn.query(
           `SELECT p.*,
-                  (SELECT pi.image_url 
-                   FROM product_images pi 
-                   WHERE pi.product_id = p.id 
-                   ORDER BY pi.image_order ASC 
-                   LIMIT 1) as primary_image
+                  (SELECT pi.image_url
+                   FROM product_images pi
+                   WHERE pi.product_id = p.id
+                   ORDER BY pi.image_order ASC, pi.id ASC
+                   LIMIT 1) AS primary_image
            FROM products p
-           WHERE p.id = ? FOR UPDATE`,
+           WHERE p.id = $1 FOR UPDATE`,
           [prodId]
         );
 
@@ -157,17 +154,15 @@ exports.createOrder = async (req, res, next) => {
         });
       }
 
-      const shippingAmount = 0.0; // Free delivery across India
+      const shippingAmount = 0.0;
       const totalAmount = subtotal + shippingAmount;
 
-      // Determine Payment Mode & Calculate Advance vs COD Balance strictly on server
       const paymentMode = (req.body.payment_mode || 'ONLINE').toUpperCase() === 'COD' ? 'COD' : 'ONLINE';
       let advanceAmount = totalAmount;
       let remainingCodAmount = 0.0;
       let payableAmount = totalAmount;
 
       if (paymentMode === 'COD') {
-        // ₹200 advance applies to every COD order; if order <= ₹200, collect only total amount
         advanceAmount = Math.min(200.0, totalAmount);
         remainingCodAmount = Math.max(0.0, totalAmount - advanceAmount);
         payableAmount = advanceAmount;
@@ -179,7 +174,6 @@ exports.createOrder = async (req, res, next) => {
         throw err;
       }
 
-      // Create Razorpay Order via official service for the exact payable amount
       const rzpOrder = await razorpayService.createRazorpayOrder({
         amount: payableAmount,
         receipt: orderNumber,
@@ -194,7 +188,6 @@ exports.createOrder = async (req, res, next) => {
         }
       });
 
-      // Store checkout draft in order_drafts table (No confirmed order created until payment verification!)
       const deliveryDetails = {
         full_name: full_name.trim().slice(0, 120),
         primary_mobile: cleanPrimaryMobile,
@@ -210,12 +203,12 @@ exports.createOrder = async (req, res, next) => {
         mapsUrl
       };
 
-      await conn.execute(
+      await conn.query(
         `INSERT INTO order_drafts (
           razorpay_order_id, user_id, order_number, delivery_details, items_data,
           subtotal, shipping_amount, total_amount, payment_mode, advance_amount,
           remaining_cod_amount, payable_amount, status
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'INITIATED')`,
+        ) VALUES ($1, $2, $3, $4::jsonb, $5::jsonb, $6, $7, $8, $9, $10, $11, $12, 'INITIATED')`,
         [
           rzpOrder.id,
           customerId,
@@ -275,7 +268,7 @@ exports.getSavedAddress = async (req, res, next) => {
     const rows = await db.query(
       `SELECT full_name, secondary_mobile, address, state, district, city, village, pincode
        FROM customers
-       WHERE id = ?`,
+       WHERE id = $1`,
       [customerId]
     );
 
@@ -304,9 +297,9 @@ exports.getCustomerOrders = async (req, res, next) => {
 
     const orders = await db.query(
       `SELECT o.*,
-              (SELECT COUNT(*) FROM order_items oi WHERE oi.order_id = o.id) as item_count
+              (SELECT COUNT(*) FROM order_items oi WHERE oi.order_id = o.id) AS item_count
        FROM orders o
-       WHERE o.user_id = ? AND o.deleted_at IS NULL AND o.payment_status = 'PAID'
+       WHERE o.user_id = $1 AND o.deleted_at IS NULL AND o.payment_status = 'PAID'
        ORDER BY o.created_at DESC`,
       [customerId]
     );
@@ -314,7 +307,7 @@ exports.getCustomerOrders = async (req, res, next) => {
     const formattedOrders = [];
     for (const ord of orders) {
       const items = await db.query(
-        `SELECT * FROM order_items WHERE order_id = ?`,
+        `SELECT * FROM order_items WHERE order_id = $1`,
         [ord.id]
       );
 
@@ -355,7 +348,7 @@ exports.getOrderByNumber = async (req, res, next) => {
     }
 
     const orders = await db.query(
-      `SELECT * FROM orders WHERE order_number = ? AND deleted_at IS NULL LIMIT 1`,
+      `SELECT * FROM orders WHERE order_number = $1 AND deleted_at IS NULL LIMIT 1`,
       [orderNumber]
     );
 
@@ -365,24 +358,22 @@ exports.getOrderByNumber = async (req, res, next) => {
 
     const order = orders[0];
 
-    // Tracking data includes address and payment information; it is only visible to the owner.
     if (order.user_id !== customerId) {
       return res.status(403).json({ success: false, message: 'Access denied to this order.' });
     }
 
-    const items = await db.query('SELECT * FROM order_items WHERE order_id = ?', [order.id]);
-    const payments = await db.query('SELECT * FROM payments WHERE order_id = ?', [order.id]);
+    const items = await db.query('SELECT * FROM order_items WHERE order_id = $1', [order.id]);
+    const payments = await db.query('SELECT * FROM payments WHERE order_id = $1', [order.id]);
 
-    // Construct Flipkart-style Tracking Status
-    let trackingStep = 1; // 1 = ORDERED
+    let trackingStep = 1;
     let currentStatusText = 'ORDERED';
 
     if (order.is_shipped) {
-      trackingStep = 2; // 2 = SHIPPED
+      trackingStep = 2;
       currentStatusText = 'SHIPPED';
     }
     if (order.is_delivered) {
-      trackingStep = 3; // 3 = DELIVERED
+      trackingStep = 3;
       currentStatusText = 'DELIVERED';
     }
 
@@ -466,8 +457,8 @@ exports.getOrderByNumber = async (req, res, next) => {
 exports.getAdminOrders = async (req, res, next) => {
   try {
     const {
-      status, // 'all', 'ordered', 'shipped', 'delivered', 'deleted'
-      date_filter, // 'today', 'yesterday', '7days', '30days', 'custom'
+      status,
+      date_filter,
       start_date,
       end_date,
       search,
@@ -481,58 +472,61 @@ exports.getAdminOrders = async (req, res, next) => {
     const params = [];
     const countParams = [];
 
-    let whereConditions = [];
+    const whereConditions = [];
 
-    // Status filtering
     if (status === 'deleted') {
       whereConditions.push(`o.deleted_at IS NOT NULL`);
     } else {
       whereConditions.push(`o.deleted_at IS NULL`);
       if (status === 'ordered') {
-        whereConditions.push(`o.is_shipped = 0 AND o.is_delivered = 0`);
+        whereConditions.push(`o.is_shipped = FALSE AND o.is_delivered = FALSE`);
       } else if (status === 'shipped') {
-        whereConditions.push(`o.is_shipped = 1 AND o.is_delivered = 0`);
+        whereConditions.push(`o.is_shipped = TRUE AND o.is_delivered = FALSE`);
       } else if (status === 'delivered') {
-        whereConditions.push(`o.is_delivered = 1`);
+        whereConditions.push(`o.is_delivered = TRUE`);
       }
     }
 
-    // Date range filtering
     if (date_filter === 'today') {
-      whereConditions.push(`DATE(o.created_at) = CURDATE()`);
+      whereConditions.push(`o.created_at::date = CURRENT_DATE`);
     } else if (date_filter === 'yesterday') {
-      whereConditions.push(`DATE(o.created_at) = SUBDATE(CURDATE(), 1)`);
+      whereConditions.push(`o.created_at::date = (CURRENT_DATE - INTERVAL '1 day')::date`);
     } else if (date_filter === '7days') {
-      whereConditions.push(`o.created_at >= NOW() - INTERVAL 7 DAY`);
+      whereConditions.push(`o.created_at >= NOW() - INTERVAL '7 days'`);
     } else if (date_filter === '30days') {
-      whereConditions.push(`o.created_at >= NOW() - INTERVAL 30 DAY`);
+      whereConditions.push(`o.created_at >= NOW() - INTERVAL '30 days'`);
     } else if (date_filter === 'custom' && start_date && end_date) {
-      whereConditions.push(`o.created_at BETWEEN ? AND ?`);
+      const startIdx = params.length + 1;
+      const endIdx = params.length + 2;
+      whereConditions.push(`o.created_at BETWEEN $${startIdx} AND $${endIdx}`);
       params.push(start_date, end_date);
       countParams.push(start_date, end_date);
     }
 
-    // Search query
     if (search && search.trim()) {
       const term = `%${search.trim()}%`;
-      whereConditions.push(`(o.order_number LIKE ? OR o.full_name LIKE ? OR o.primary_mobile LIKE ?)`);
-      params.push(term, term, term);
-      countParams.push(term, term, term);
+      const termIdx = params.length + 1;
+      whereConditions.push(`(o.order_number ILIKE $${termIdx} OR o.full_name ILIKE $${termIdx} OR o.primary_mobile ILIKE $${termIdx})`);
+      params.push(term);
+      countParams.push(term);
     }
 
     const whereSql = whereConditions.length > 0 ? `WHERE ${whereConditions.join(' AND ')}` : '';
 
-    const countRows = await db.query(`SELECT COUNT(*) as total FROM orders o ${whereSql}`, countParams);
+    const countRows = await db.query(`SELECT COUNT(*) AS total FROM orders o ${whereSql}`, countParams);
     const totalItems = countRows[0].total;
 
+    const limitIdx = params.length + 1;
+    const offsetIdx = params.length + 2;
+
     const orders = await db.query(
-      `SELECT o.*, c.mobile_number as registered_mobile,
-              (SELECT COUNT(*) FROM order_items oi WHERE oi.order_id = o.id) as item_count
+      `SELECT o.*, c.mobile_number AS registered_mobile,
+              (SELECT COUNT(*) FROM order_items oi WHERE oi.order_id = o.id) AS item_count
        FROM orders o
        LEFT JOIN customers c ON o.user_id = c.id
        ${whereSql}
        ORDER BY o.id DESC
-       LIMIT ? OFFSET ?`,
+       LIMIT $${limitIdx} OFFSET $${offsetIdx}`,
       [...params, pageSize, offset]
     );
 
@@ -570,14 +564,17 @@ exports.getAdminOrders = async (req, res, next) => {
 // 2. Admin: Get full order details with items for modal
 exports.getAdminOrderDetail = async (req, res, next) => {
   try {
-    const { id } = req.params;
+    const orderId = parseInt(req.params.id, 10);
+    if (Number.isNaN(orderId) || orderId <= 0) {
+      return res.status(404).json({ success: false, message: 'Order not found' });
+    }
 
     const orders = await db.query(
-      `SELECT o.*, c.mobile_number as registered_mobile
+      `SELECT o.*, c.mobile_number AS registered_mobile
        FROM orders o
        LEFT JOIN customers c ON o.user_id = c.id
-       WHERE o.id = ?`,
-      [id]
+       WHERE o.id = $1`,
+      [orderId]
     );
 
     if (orders.length === 0) {
@@ -585,8 +582,8 @@ exports.getAdminOrderDetail = async (req, res, next) => {
     }
 
     const order = orders[0];
-    const items = await db.query('SELECT * FROM order_items WHERE order_id = ?', [id]);
-    const payments = await db.query('SELECT * FROM payments WHERE order_id = ?', [id]);
+    const items = await db.query('SELECT * FROM order_items WHERE order_id = $1', [orderId]);
+    const payments = await db.query('SELECT * FROM payments WHERE order_id = $1', [orderId]);
 
     return res.status(200).json({
       success: true,
@@ -621,10 +618,14 @@ exports.getAdminOrderDetail = async (req, res, next) => {
 // 3. Admin: Update order status (Shipped & Delivered rules enforced)
 exports.updateOrderStatus = async (req, res, next) => {
   try {
-    const { id } = req.params;
+    const orderId = parseInt(req.params.id, 10);
+    if (Number.isNaN(orderId) || orderId <= 0) {
+      return res.status(404).json({ success: false, message: 'Order not found' });
+    }
+
     const { is_shipped, is_delivered } = req.body;
 
-    const orders = await db.query('SELECT * FROM orders WHERE id = ?', [id]);
+    const orders = await db.query('SELECT * FROM orders WHERE id = $1', [orderId]);
     if (orders.length === 0) {
       return res.status(404).json({ success: false, message: 'Order not found' });
     }
@@ -633,12 +634,10 @@ exports.updateOrderStatus = async (req, res, next) => {
     const targetShipped = is_shipped !== undefined ? Boolean(is_shipped) : Boolean(currentOrder.is_shipped);
     let targetDelivered = is_delivered !== undefined ? Boolean(is_delivered) : Boolean(currentOrder.is_delivered);
 
-    // If Shipped is unticked or false, Delivered must automatically become false
     if (!targetShipped) {
       targetDelivered = false;
     }
 
-    // Rule: Delivered cannot be explicitly set if Shipped is false
     if (Boolean(is_delivered) && !targetShipped) {
       return res.status(400).json({
         success: false,
@@ -646,32 +645,29 @@ exports.updateOrderStatus = async (req, res, next) => {
       });
     }
 
-    const newShipped = targetShipped ? 1 : 0;
-    const newDelivered = targetDelivered ? 1 : 0;
-
-    const shippedAt = newShipped ? (currentOrder.shipped_at || new Date()) : null;
-    const deliveredAt = newDelivered ? (currentOrder.delivered_at || new Date()) : null;
+    const shippedAt = targetShipped ? (currentOrder.shipped_at || new Date()) : null;
+    const deliveredAt = targetDelivered ? (currentOrder.delivered_at || new Date()) : null;
 
     await db.query(
       `UPDATE orders
-       SET is_shipped = ?,
-           shipped_at = ?,
-           is_delivered = ?,
-           delivered_at = ?
-       WHERE id = ?`,
-      [newShipped, shippedAt, newDelivered, deliveredAt, id]
+       SET is_shipped = $1,
+           shipped_at = $2,
+           is_delivered = $3,
+           delivered_at = $4
+       WHERE id = $5`,
+      [targetShipped, shippedAt, targetDelivered, deliveredAt, orderId]
     );
 
-    await logAdminAction(req.admin.id, 'ORDER_STATUS_UPDATED', 'ORDER', id, {
-      is_shipped: newShipped,
-      is_delivered: newDelivered
+    await logAdminAction(req.admin.id, 'ORDER_STATUS_UPDATED', 'ORDER', orderId, {
+      is_shipped: targetShipped,
+      is_delivered: targetDelivered
     });
 
     return res.status(200).json({
       success: true,
       message: 'Order status updated successfully',
-      is_shipped: Boolean(newShipped),
-      is_delivered: Boolean(newDelivered),
+      is_shipped: targetShipped,
+      is_delivered: targetDelivered,
       shipped_at: shippedAt,
       delivered_at: deliveredAt
     });
@@ -683,15 +679,18 @@ exports.updateOrderStatus = async (req, res, next) => {
 // 4. Admin: Soft delete order
 exports.softDeleteOrder = async (req, res, next) => {
   try {
-    const { id } = req.params;
+    const orderId = parseInt(req.params.id, 10);
+    if (Number.isNaN(orderId) || orderId <= 0) {
+      return res.status(404).json({ success: false, message: 'Order not found' });
+    }
 
-    const orders = await db.query('SELECT order_number FROM orders WHERE id = ?', [id]);
+    const orders = await db.query('SELECT order_number FROM orders WHERE id = $1', [orderId]);
     if (orders.length === 0) {
       return res.status(404).json({ success: false, message: 'Order not found' });
     }
 
-    await db.query('UPDATE orders SET deleted_at = CURRENT_TIMESTAMP WHERE id = ?', [id]);
-    await logAdminAction(req.admin.id, 'ORDER_SOFT_DELETED', 'ORDER', id, {
+    await db.query('UPDATE orders SET deleted_at = CURRENT_TIMESTAMP WHERE id = $1', [orderId]);
+    await logAdminAction(req.admin.id, 'ORDER_SOFT_DELETED', 'ORDER', orderId, {
       order_number: orders[0].order_number
     });
 
@@ -707,11 +706,15 @@ exports.softDeleteOrder = async (req, res, next) => {
 // 5. Admin: Save or update admin remark
 exports.updateOrderRemark = async (req, res, next) => {
   try {
-    const { id } = req.params;
+    const orderId = parseInt(req.params.id, 10);
+    if (Number.isNaN(orderId) || orderId <= 0) {
+      return res.status(404).json({ success: false, message: 'Order not found' });
+    }
+
     const { remark } = req.body;
 
-    await db.query('UPDATE orders SET admin_remark = ? WHERE id = ?', [remark || '', id]);
-    await logAdminAction(req.admin.id, 'ORDER_REMARK_SAVED', 'ORDER', id, { remark });
+    await db.query('UPDATE orders SET admin_remark = $1 WHERE id = $2', [remark || '', orderId]);
+    await logAdminAction(req.admin.id, 'ORDER_REMARK_SAVED', 'ORDER', orderId, { remark });
 
     return res.status(200).json({
       success: true,

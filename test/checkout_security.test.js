@@ -59,13 +59,14 @@ async function runSecurityTests() {
     } else {
       const ins = await query(
         `INSERT INTO customers (mobile_number, full_name, address, state, district, pincode)
-         VALUES ('7976580896', 'Security Tester', '123 Test Lane', 'Rajasthan', 'Udaipur', '313001')`
+         VALUES ('7976580896', 'Security Tester', '123 Test Lane', 'Rajasthan', 'Udaipur', '313001')
+         RETURNING id`
       );
-      testUser = { id: ins.insertId, mobile_number: '7976580896' };
+      testUser = { id: ins[0].id, mobile_number: '7976580896' };
     }
 
     // Get an active product from DB
-    const [product] = await query('SELECT * FROM products WHERE is_active = 1 AND is_out_of_stock = 0 LIMIT 1');
+    const [product] = await query('SELECT * FROM products WHERE is_active = TRUE AND is_out_of_stock = FALSE LIMIT 1');
     if (!product) throw new Error('No active in-stock product found for testing.');
 
     console.log(`Using test product: ID=${product.id}, Name="${product.name}", DB Price=₹${product.discounted_price}`);
@@ -115,7 +116,7 @@ async function runSecurityTests() {
     // TEST 2: Out of stock validation
     console.log('\n[Test 2] Out of Stock during checkout validation...');
     // Temporarily set a product as out of stock
-    await query('UPDATE products SET is_out_of_stock = 1 WHERE id = ?', [product.id]);
+    await query('UPDATE products SET is_out_of_stock = TRUE WHERE id = $1', [product.id]);
 
     const { req: oosReq, res: oosRes, next: oosNext, getStatus: getOosStatus, getData: getOosData } = mockReqRes({
       body: {
@@ -141,7 +142,7 @@ async function runSecurityTests() {
     }
 
     // Restore product stock
-    await query('UPDATE products SET is_out_of_stock = 0 WHERE id = ?', [product.id]);
+    await query('UPDATE products SET is_out_of_stock = FALSE WHERE id = $1', [product.id]);
 
     // TEST 3: Payment Verification & Idempotency
     console.log('\n[Test 3] Payment Verification & Idempotent Confirmation...');
@@ -169,7 +170,7 @@ async function runSecurityTests() {
     console.log(`Verification status: ${getVerifyStatus()}, response: ${getVerifyData()?.message}`);
 
     // Verify DB order state is now PAID
-    const [paidOrder] = await query('SELECT id, payment_status, total_amount FROM orders WHERE order_number = ?', [createdOrder.orderNumber]);
+    const [paidOrder] = await query('SELECT id, payment_status, total_amount FROM orders WHERE order_number = $1', [createdOrder.orderNumber]);
     console.log(`Order status in DB: ${paidOrder.payment_status}`);
     if (paidOrder.payment_status === 'PAID') {
       console.log('✓ PASS: Order marked PAID after payment verification.');
@@ -178,7 +179,7 @@ async function runSecurityTests() {
     }
 
     // Check payment record
-    const [paymentRecord] = await query('SELECT * FROM payments WHERE order_id = ?', [paidOrder.id]);
+    const [paymentRecord] = await query('SELECT * FROM payments WHERE order_id = $1', [paidOrder.id]);
     console.log(`Payment record created: Razorpay ID = ${paymentRecord.razorpay_payment_id}, Status = ${paymentRecord.payment_status}`);
     if (paymentRecord.payment_status === 'PAID') {
       console.log('✓ PASS: Payment successfully recorded in DB.');
@@ -200,7 +201,7 @@ async function runSecurityTests() {
     console.log(`Duplicate verification status: ${getDupStatus()}, response: ${getDupData()?.message}`);
     
     // Check how many payment records exist for this order (should still be 1, never duplicated)
-    const [paymentsCount] = await query('SELECT COUNT(*) as count FROM payments WHERE order_id = ?', [paidOrder.id]);
+    const [paymentsCount] = await query('SELECT COUNT(*) as count FROM payments WHERE order_id = $1', [paidOrder.id]);
     console.log(`Payments count for order ${paidOrder.id}: ${paymentsCount.count}`);
     if (paymentsCount.count === 1) {
       console.log('✓ PASS: Duplicate verification processed idempotently without creating duplicate payment records.');
@@ -240,7 +241,7 @@ async function runSecurityTests() {
     await paymentController.handlePaymentFailed(reportFailReq, reportFailRes, reportFailNext);
     console.log(`Report fail status: ${getFailStatus()}, message: ${getFailData()?.message}`);
 
-    const [failedDraftInDb] = await query('SELECT status FROM order_drafts WHERE razorpay_order_id = ?', [failOrder.razorpayOrderId]);
+    const [failedDraftInDb] = await query('SELECT status FROM order_drafts WHERE razorpay_order_id = $1', [failOrder.razorpayOrderId]);
     console.log(`Failed draft status in DB: ${failedDraftInDb?.status}`);
     if (failedDraftInDb?.status === 'CANCELLED' || failedDraftInDb?.status === 'FAILED') {
       console.log('✓ PASS: Checkout draft correctly marked FAILED/CANCELLED without creating confirmed order.');
@@ -285,7 +286,7 @@ async function runSecurityTests() {
     }
 
     // Verify DB stored correctly in order_drafts
-    const [dbCodDraft] = await query('SELECT payment_mode, advance_amount, remaining_cod_amount, status FROM order_drafts WHERE razorpay_order_id = ?', [codOrder.razorpayOrderId]);
+    const [dbCodDraft] = await query('SELECT payment_mode, advance_amount, remaining_cod_amount, status FROM order_drafts WHERE razorpay_order_id = $1', [codOrder.razorpayOrderId]);
     if (dbCodDraft.payment_mode === 'COD' && Number(dbCodDraft.advance_amount) === expectedAdvance) {
       console.log('✓ PASS: COD details verified in database schema.');
     } else {
@@ -341,7 +342,7 @@ async function runSecurityTests() {
     await paymentController.handleWebhook(hookReq2, hookRes2, hookNext2);
     console.log(`Duplicate webhook status: ${getHookStatus2()}, response: ${getHookData2()?.message}`);
 
-    const [recordedEvent] = await query('SELECT * FROM webhook_events WHERE event_id = ?', [testEventId]);
+    const [recordedEvent] = await query('SELECT * FROM webhook_events WHERE event_id = $1', [testEventId]);
     if (recordedEvent && getHookData2()?.already_processed === true) {
       console.log('✓ PASS: Webhook processed idempotently and recorded in webhook_events table.');
     } else {
@@ -354,7 +355,7 @@ async function runSecurityTests() {
     const testMobile = '9286129921';
     
     // Clean prior OTP test records
-    await query('DELETE FROM otp_verifications WHERE mobile_number = ?', [testMobile]);
+    await query('DELETE FROM otp_verifications WHERE mobile_number = $1', [testMobile]);
 
     // Generate real OTP
     const sendResult = await otpService.sendOtp(testMobile);
@@ -369,12 +370,12 @@ async function runSecurityTests() {
     }
 
     console.log('\n[Cleanup] Cleaning up test records...');
-    await query('DELETE FROM payments WHERE order_id = ?', [paidOrder.id]);
-    await query('DELETE FROM order_items WHERE order_id = ?', [paidOrder.id]);
-    await query('DELETE FROM orders WHERE id = ?', [paidOrder.id]);
-    await query('DELETE FROM order_drafts WHERE razorpay_order_id IN (?, ?, ?)', [createdOrder.razorpayOrderId, failOrder.razorpayOrderId, codOrder.razorpayOrderId]);
-    await query('DELETE FROM webhook_events WHERE event_id = ?', [testEventId]);
-    await query('DELETE FROM otp_verifications WHERE mobile_number = ?', [testMobile]);
+    await query('DELETE FROM payments WHERE order_id = $1', [paidOrder.id]);
+    await query('DELETE FROM order_items WHERE order_id = $1', [paidOrder.id]);
+    await query('DELETE FROM orders WHERE id = $1', [paidOrder.id]);
+    await query('DELETE FROM order_drafts WHERE razorpay_order_id = ANY($1::text[])', [[createdOrder.razorpayOrderId, failOrder.razorpayOrderId, codOrder.razorpayOrderId]]);
+    await query('DELETE FROM webhook_events WHERE event_id = $1', [testEventId]);
+    await query('DELETE FROM otp_verifications WHERE mobile_number = $1', [testMobile]);
     console.log('✓ Test records cleaned up.');
 
     console.log('\n=== ALL SECURITY AND INTEGRATION TESTS COMPLETED SUCCESSFULLY! ===');

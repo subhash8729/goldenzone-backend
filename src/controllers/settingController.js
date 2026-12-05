@@ -23,7 +23,7 @@ exports.getSettings = async (req, res, next) => {
 // 2. Admin: Update settings in bulk or individually
 exports.updateSettings = async (req, res, next) => {
   try {
-    const { settings } = req.body; // { hero_title: '...', hero_subtitle: '...', ... }
+    const { settings } = req.body;
 
     if (!settings || typeof settings !== 'object') {
       return res.status(400).json({ success: false, message: 'Settings object required' });
@@ -34,8 +34,8 @@ exports.updateSettings = async (req, res, next) => {
       const val = String(settings[key]);
       await db.query(
         `INSERT INTO site_settings (setting_key, setting_value)
-         VALUES (?, ?)
-         ON DUPLICATE KEY UPDATE setting_value = VALUES(setting_value)`,
+         VALUES ($1, $2)
+         ON CONFLICT (setting_key) DO UPDATE SET setting_value = EXCLUDED.setting_value`,
         [key, val]
       );
     }
@@ -77,7 +77,7 @@ exports.submitEnquiry = async (req, res, next) => {
 
     await db.query(
       `INSERT INTO enquiries (name, mobile_number, email, subject, message)
-       VALUES (?, ?, ?, ?, ?)`,
+       VALUES ($1, $2, $3, $4, $5)`,
       [
         name.trim(),
         cleanMobile,

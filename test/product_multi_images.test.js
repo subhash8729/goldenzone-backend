@@ -200,14 +200,14 @@ async function runMultiImagesTest() {
     console.log(`✓ [Step 6a] Image B (ID: ${imageBId}) deleted successfully.`);
 
     // Verify the product still exists in DB!
-    const [prodCheck] = await db.query('SELECT id, name FROM products WHERE id = ?', [testProductId]);
+    const [prodCheck] = await db.query('SELECT id, name FROM products WHERE id = $1', [testProductId]);
     if (!prodCheck) {
       throw new Error('FAIL: Product itself was deleted when deleting an image!');
     }
     console.log('✓ [Step 6b] PASS: Product row remains intact in products table.');
 
     // Verify remaining images in DB are exactly 2 (Image C and Image A)
-    const [imgCheck] = await db.query('SELECT COUNT(*) as count FROM product_images WHERE product_id = ?', [testProductId]);
+    const [imgCheck] = await db.query('SELECT COUNT(*) as count FROM product_images WHERE product_id = $1', [testProductId]);
     if (imgCheck.count !== 2) {
       throw new Error(`Expected 2 images remaining, found ${imgCheck.count}`);
     }

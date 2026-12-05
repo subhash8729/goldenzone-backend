@@ -1,8 +1,6 @@
 const db = require('../config/db');
 const razorpayService = require('../services/razorpayService');
-const { logAdminAction } = require('./authController');
 
-// Format full readable date e.g. "18 Sep 2026, 10:45 PM"
 function formatReadableDate(date) {
   if (!date) return '';
   const d = new Date(date);
@@ -19,7 +17,6 @@ function formatReadableDate(date) {
 /**
  * 1. Customer: Verify payment signature after checkout modal
  * Verifies Razorpay HMAC SHA256 signature and confirms order idempotently.
- * Rule: NO order is created in `orders` table until payment is verified server-side.
  */
 exports.verifyPayment = async (req, res, next) => {
   try {
@@ -48,7 +45,6 @@ exports.verifyPayment = async (req, res, next) => {
     const cleanPaymentId = razorpay_payment_id.trim();
     const cleanSignature = razorpay_signature.trim();
 
-    // 1. Cryptographic HMAC-SHA256 signature check (Server-side verification)
     const isValid = razorpayService.verifyPaymentSignature({
       razorpay_order_id: cleanOrderId,
       razorpay_payment_id: cleanPaymentId,
@@ -56,11 +52,10 @@ exports.verifyPayment = async (req, res, next) => {
     });
 
     if (!isValid) {
-      // Mark draft as FAILED for security audit
       await db.query(
         `UPDATE order_drafts
          SET status = 'FAILED'
-         WHERE razorpay_order_id = ? AND user_id = ? AND status = 'INITIATED'`,
+         WHERE razorpay_order_id = $1 AND user_id = $2 AND status = 'INITIATED'`,
         [cleanOrderId, customerId]
       );
 
@@ -70,7 +65,6 @@ exports.verifyPayment = async (req, res, next) => {
       });
     }
 
-    // 2. Fetch live payment details from Razorpay API for deep verification
     let paymentMethod = 'RAZORPAY';
     let rzpPayment = null;
     try {
@@ -80,14 +74,13 @@ exports.verifyPayment = async (req, res, next) => {
           paymentMethod = String(rzpPayment.method).toUpperCase();
         }
 
-        // Validate payment status if returned by Razorpay API
         if (rzpPayment.status) {
           const statusLower = String(rzpPayment.status).toLowerCase();
           if (!['captured', 'authorized'].includes(statusLower)) {
             await db.query(
               `UPDATE order_drafts
                SET status = 'FAILED'
-               WHERE razorpay_order_id = ? AND user_id = ? AND status = 'INITIATED'`,
+               WHERE razorpay_order_id = $1 AND user_id = $2 AND status = 'INITIATED'`,
               [cleanOrderId, customerId]
             );
 
@@ -98,7 +91,6 @@ exports.verifyPayment = async (req, res, next) => {
           }
         }
 
-        // Validate order_id binding
         if (rzpPayment.order_id && rzpPayment.order_id !== cleanOrderId) {
           return res.status(400).json({
             success: false,
@@ -106,7 +98,6 @@ exports.verifyPayment = async (req, res, next) => {
           });
         }
 
-        // Validate currency
         if (rzpPayment.currency && String(rzpPayment.currency).toUpperCase() !== 'INR') {
           return res.status(400).json({
             success: false,
@@ -118,12 +109,10 @@ exports.verifyPayment = async (req, res, next) => {
       console.log('Notice: Live payment fetch skipped or errored:', e.message);
     }
 
-    // 3. Create confirmed order atomically in MySQL transaction
-    // Enforce consistent locking order: order_drafts first, then orders
+    // Create confirmed order atomically in PostgreSQL transaction
     const verifyResult = await db.withTransaction(async (conn) => {
-      // Step A: Lock and load draft from order_drafts
-      const [draftRows] = await conn.execute(
-        `SELECT * FROM order_drafts WHERE razorpay_order_id = ? FOR UPDATE`,
+      const { rows: draftRows } = await conn.query(
+        `SELECT * FROM order_drafts WHERE razorpay_order_id = $1 FOR UPDATE`,
         [cleanOrderId]
       );
 
@@ -140,7 +129,6 @@ exports.verifyPayment = async (req, res, next) => {
         throw error;
       }
 
-      // Check draft session age (max 24 hours)
       const draftAgeMs = Date.now() - new Date(draft.created_at).getTime();
       if (draftAgeMs > 24 * 60 * 60 * 1000) {
         const error = new Error('Checkout session has expired. Please initiate a new order.');
@@ -148,7 +136,6 @@ exports.verifyPayment = async (req, res, next) => {
         throw error;
       }
 
-      // Validate live fetched amount against server-calculated draft amount
       if (rzpPayment && rzpPayment.amount) {
         const expectedPaise = Math.round(Number(draft.payable_amount) * 100);
         if (Number(rzpPayment.amount) !== expectedPaise) {
@@ -158,10 +145,9 @@ exports.verifyPayment = async (req, res, next) => {
         }
       }
 
-      // Step B: Lock orders to check if order already confirmed (idempotency check)
-      const [existingOrders] = await conn.execute(
+      const { rows: existingOrders } = await conn.query(
         `SELECT id, order_number, payment_status, user_id
-         FROM orders WHERE razorpay_order_id = ? FOR UPDATE`,
+         FROM orders WHERE razorpay_order_id = $1 FOR UPDATE`,
         [cleanOrderId]
       );
 
@@ -179,11 +165,9 @@ exports.verifyPayment = async (req, res, next) => {
         };
       }
 
-      // If draft is already marked COMPLETED (e.g. concurrent webhook confirmed it),
-      // look up existing order by order_number
       if (draft.status === 'COMPLETED') {
-        const [ordersByNumber] = await conn.execute(
-          `SELECT id, order_number, user_id FROM orders WHERE order_number = ? FOR UPDATE`,
+        const { rows: ordersByNumber } = await conn.query(
+          `SELECT id, order_number, user_id FROM orders WHERE order_number = $1 FOR UPDATE`,
           [draft.order_number]
         );
         if (ordersByNumber.length > 0) {
@@ -204,15 +188,15 @@ exports.verifyPayment = async (req, res, next) => {
       const delivery = typeof draft.delivery_details === 'string' ? JSON.parse(draft.delivery_details) : draft.delivery_details;
       const items = typeof draft.items_data === 'string' ? JSON.parse(draft.items_data) : draft.items_data;
 
-      // Step C: Insert confirmed Order record with PAID payment status ONLY NOW
-      const [orderInsert] = await conn.execute(
+      const { rows: orderInsert } = await conn.query(
         `INSERT INTO orders (
           order_number, user_id, full_name, primary_mobile, secondary_mobile,
           address, state, district, city, village, pincode,
           latitude, longitude, maps_url,
           subtotal, shipping_amount, total_amount, payment_mode, advance_amount, remaining_cod_amount,
           payment_status, razorpay_order_id, is_shipped, is_delivered
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'PAID', ?, 0, 0)`,
+        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, 'PAID', $21, FALSE, FALSE)
+        RETURNING id`,
         [
           draft.order_number,
           draft.user_id,
@@ -238,15 +222,14 @@ exports.verifyPayment = async (req, res, next) => {
         ]
       );
 
-      const newOrderId = orderInsert.insertId;
+      const newOrderId = orderInsert[0].id;
 
-      // Step D: Insert Order Items
       for (const it of items) {
-        await conn.execute(
+        await conn.query(
           `INSERT INTO order_items (
             order_id, product_id, product_name, product_sku, product_image,
             unit_price, quantity, subtotal_price
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+          ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
           [
             newOrderId,
             it.productId || it.product_id,
@@ -260,13 +243,12 @@ exports.verifyPayment = async (req, res, next) => {
         );
       }
 
-      // Step E: Insert Payment Record
-      await conn.execute(
+      await conn.query(
         `INSERT INTO payments (
           order_id, user_id, amount, payment_mode, payment_type, remaining_cod_amount,
           payment_method, transaction_id, razorpay_order_id, razorpay_payment_id,
           razorpay_signature, payment_status, gateway
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'PAID', 'RAZORPAY')`,
+        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, 'PAID', 'RAZORPAY')`,
         [
           newOrderId,
           draft.user_id,
@@ -282,24 +264,22 @@ exports.verifyPayment = async (req, res, next) => {
         ]
       );
 
-      // Step F: Mark draft as COMPLETED
-      await conn.execute(
-        `UPDATE order_drafts SET status = 'COMPLETED' WHERE id = ?`,
+      await conn.query(
+        `UPDATE order_drafts SET status = 'COMPLETED' WHERE id = $1`,
         [draft.id]
       );
 
-      // Step G: Update customer saved delivery details
-      await conn.execute(
+      await conn.query(
         `UPDATE customers
-         SET full_name = ?,
-             secondary_mobile = ?,
-             address = ?,
-             state = ?,
-             district = ?,
-             city = ?,
-             village = ?,
-             pincode = ?
-         WHERE id = ?`,
+         SET full_name = $1,
+             secondary_mobile = $2,
+             address = $3,
+             state = $4,
+             district = $5,
+             city = $6,
+             village = $7,
+             pincode = $8
+         WHERE id = $9`,
         [
           delivery.full_name,
           delivery.secondary_mobile || null,
@@ -355,8 +335,8 @@ exports.handlePaymentFailed = async (req, res, next) => {
       const cleanOrderId = razorpay_order_id.trim();
       await db.query(
         `UPDATE order_drafts
-         SET status = ?
-         WHERE razorpay_order_id = ? AND user_id = ? AND status = 'INITIATED'`,
+         SET status = $1
+         WHERE razorpay_order_id = $2 AND user_id = $3 AND status = 'INITIATED'`,
         [newStatus, cleanOrderId, customerId]
       );
     }
@@ -372,13 +352,6 @@ exports.handlePaymentFailed = async (req, res, next) => {
 
 /**
  * 3. Razorpay Official Webhook Handler
- * Verified via HMAC SHA-256 using RAZORPAY_WEBHOOK_SECRET
- * Strictly processes required payment and refund events idempotently:
- * - payment.captured
- * - payment.failed
- * - refund.created
- * - refund.processed
- * - refund.failed
  */
 exports.handleWebhook = async (req, res, next) => {
   try {
@@ -390,7 +363,6 @@ exports.handleWebhook = async (req, res, next) => {
       return res.status(400).json({ success: false, message: 'Missing signature or payload.' });
     }
 
-    // Cryptographically verify webhook signature
     const isValid = razorpayService.verifyWebhookSignature(rawBody, signature);
 
     if (!isValid) {
@@ -404,7 +376,6 @@ exports.handleWebhook = async (req, res, next) => {
 
     console.log(`🔔 [Razorpay Webhook Event]: ${event} (Event ID: ${eventId || 'N/A'})`);
 
-    // Only allow configured relevant events
     const allowedEvents = [
       'payment.captured',
       'payment.failed',
@@ -418,10 +389,9 @@ exports.handleWebhook = async (req, res, next) => {
       return res.status(200).json({ status: 'ignored_unrelated_event' });
     }
 
-    // IDEMPOTENCY CHECK: Ensure this event has not already been processed
     if (eventId) {
       const existingEvents = await db.query(
-        'SELECT event_id FROM webhook_events WHERE event_id = ? LIMIT 1',
+        'SELECT event_id FROM webhook_events WHERE event_id = $1 LIMIT 1',
         [eventId]
       );
 
@@ -431,21 +401,15 @@ exports.handleWebhook = async (req, res, next) => {
       }
     }
 
-    // Process event within database transaction
     await db.withTransaction(async (conn) => {
-      // Record event ID to guarantee idempotency (safely ignore concurrent duplicate inserts)
       if (eventId) {
-        try {
-          await conn.execute(
-            'INSERT INTO webhook_events (event_id, event_type, payload) VALUES (?, ?, ?)',
-            [eventId, event, JSON.stringify({ event, eventId, timestamp: Date.now() })]
-          );
-        } catch (dupErr) {
-          if (dupErr.code === 'ER_DUP_ENTRY') {
-            console.log(`ℹ️ [Razorpay Webhook]: Concurrent event ${eventId} already recorded.`);
-            return;
-          }
-          throw dupErr;
+        const evtInsert = await conn.query(
+          'INSERT INTO webhook_events (event_id, event_type, payload) VALUES ($1, $2, $3::jsonb) ON CONFLICT (event_id) DO NOTHING RETURNING event_id',
+          [eventId, event, JSON.stringify({ event, eventId, timestamp: Date.now() })]
+        );
+        if (evtInsert.rowCount === 0) {
+          console.log(`ℹ️ [Razorpay Webhook]: Concurrent event ${eventId} already recorded.`);
+          return;
         }
       }
 
@@ -458,33 +422,32 @@ exports.handleWebhook = async (req, res, next) => {
         const method = paymentEntity?.method ? String(paymentEntity.method).toUpperCase() : 'RAZORPAY';
 
         if (rzpOrderId) {
-          // Lock in consistent order: order_drafts first, then orders
-          const [draftRows] = await conn.execute(
-            `SELECT * FROM order_drafts WHERE razorpay_order_id = ? FOR UPDATE`,
+          const { rows: draftRows } = await conn.query(
+            `SELECT * FROM order_drafts WHERE razorpay_order_id = $1 FOR UPDATE`,
             [rzpOrderId]
           );
 
-          const [orders] = await conn.execute(
+          const { rows: orders } = await conn.query(
             `SELECT id, order_number, payment_status
-             FROM orders WHERE razorpay_order_id = ? FOR UPDATE`,
+             FROM orders WHERE razorpay_order_id = $1 FOR UPDATE`,
             [rzpOrderId]
           );
 
           if (orders.length > 0) {
             const order = orders[0];
             if (order.payment_status !== 'PAID') {
-              await conn.execute(
-                `UPDATE orders SET payment_status = 'PAID' WHERE id = ?`,
+              await conn.query(
+                `UPDATE orders SET payment_status = 'PAID' WHERE id = $1`,
                 [order.id]
               );
-              await conn.execute(
+              await conn.query(
                 `UPDATE payments
                  SET payment_status = 'PAID',
-                     razorpay_payment_id = COALESCE(?, razorpay_payment_id),
-                     transaction_id = COALESCE(?, transaction_id),
-                     payment_method = ?,
+                     razorpay_payment_id = COALESCE($1, razorpay_payment_id),
+                     transaction_id = COALESCE($2, transaction_id),
+                     payment_method = $3,
                      error_reason = NULL
-                 WHERE order_id = ? OR razorpay_order_id = ?`,
+                 WHERE order_id = $4 OR razorpay_order_id = $5`,
                 [rzpPaymentId, rzpPaymentId, method, order.id, rzpOrderId]
               );
               console.log(`✅ [Razorpay Webhook]: Existing Order #${order.order_number} confirmed & marked as PAID via payment.captured`);
@@ -492,20 +455,17 @@ exports.handleWebhook = async (req, res, next) => {
           } else if (draftRows.length > 0) {
             const draft = draftRows[0];
 
-            // If draft is already completed, do not duplicate order
             if (draft.status === 'COMPLETED') {
               console.log(`ℹ️ [Razorpay Webhook]: Draft ${rzpOrderId} is already COMPLETED. Skipping duplicate creation.`);
               return;
             }
 
-            // Anti-tampering check: Validate webhook payment amount against server-calculated draft amount
             const expectedPaise = Math.round(Number(draft.payable_amount) * 100);
             if (entityAmount && Number(entityAmount) !== expectedPaise) {
               console.error(`❌ [Razorpay Webhook]: Amount mismatch for order ${rzpOrderId}! Expected: ${expectedPaise} paise, Received: ${entityAmount} paise. Rejecting.`);
               return;
             }
 
-            // Validate currency
             if (entityCurrency && String(entityCurrency).toUpperCase() !== 'INR') {
               console.error(`❌ [Razorpay Webhook]: Currency mismatch for order ${rzpOrderId}! Expected INR, Received: ${entityCurrency}. Rejecting.`);
               return;
@@ -514,14 +474,15 @@ exports.handleWebhook = async (req, res, next) => {
             const delivery = typeof draft.delivery_details === 'string' ? JSON.parse(draft.delivery_details) : draft.delivery_details;
             const items = typeof draft.items_data === 'string' ? JSON.parse(draft.items_data) : draft.items_data;
 
-            const [orderInsert] = await conn.execute(
+            const { rows: orderInsert } = await conn.query(
               `INSERT INTO orders (
                 order_number, user_id, full_name, primary_mobile, secondary_mobile,
                 address, state, district, city, village, pincode,
                 latitude, longitude, maps_url,
                 subtotal, shipping_amount, total_amount, payment_mode, advance_amount, remaining_cod_amount,
                 payment_status, razorpay_order_id, is_shipped, is_delivered
-              ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'PAID', ?, 0, 0)`,
+              ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, 'PAID', $21, FALSE, FALSE)
+              RETURNING id`,
               [
                 draft.order_number,
                 draft.user_id,
@@ -547,14 +508,14 @@ exports.handleWebhook = async (req, res, next) => {
               ]
             );
 
-            const newOrderId = orderInsert.insertId;
+            const newOrderId = orderInsert[0].id;
 
             for (const it of items) {
-              await conn.execute(
+              await conn.query(
                 `INSERT INTO order_items (
                   order_id, product_id, product_name, product_sku, product_image,
                   unit_price, quantity, subtotal_price
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+                ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
                 [
                   newOrderId,
                   it.productId || it.product_id,
@@ -568,12 +529,12 @@ exports.handleWebhook = async (req, res, next) => {
               );
             }
 
-            await conn.execute(
+            await conn.query(
               `INSERT INTO payments (
                 order_id, user_id, amount, payment_mode, payment_type, remaining_cod_amount,
                 payment_method, transaction_id, razorpay_order_id, razorpay_payment_id,
                 payment_status, gateway
-              ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'PAID', 'RAZORPAY')`,
+              ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, 'PAID', 'RAZORPAY')`,
               [
                 newOrderId,
                 draft.user_id,
@@ -588,8 +549,8 @@ exports.handleWebhook = async (req, res, next) => {
               ]
             );
 
-            await conn.execute(
-              `UPDATE order_drafts SET status = 'COMPLETED' WHERE id = ?`,
+            await conn.query(
+              `UPDATE order_drafts SET status = 'COMPLETED' WHERE id = $1`,
               [draft.id]
             );
 
@@ -599,23 +560,21 @@ exports.handleWebhook = async (req, res, next) => {
       } else if (event === 'payment.failed') {
         const paymentEntity = payload.payment?.entity;
         const rzpOrderId = paymentEntity?.order_id;
-        const rzpPaymentId = paymentEntity?.id;
         const failReason = paymentEntity?.error_description || paymentEntity?.error_code || 'Payment failed';
 
         if (rzpOrderId) {
-          await conn.execute(
+          await conn.query(
             `UPDATE order_drafts
              SET status = 'FAILED'
-             WHERE razorpay_order_id = ? AND status = 'INITIATED'`,
+             WHERE razorpay_order_id = $1 AND status = 'INITIATED'`,
             [rzpOrderId]
           );
 
-          // If payment record existed for this order, update its status
-          await conn.execute(
+          await conn.query(
             `UPDATE payments
              SET payment_status = 'FAILED',
-                 error_reason = ?
-             WHERE razorpay_order_id = ? AND payment_status != 'PAID'`,
+                 error_reason = $1
+             WHERE razorpay_order_id = $2 AND payment_status <> 'PAID'`,
             [failReason, rzpOrderId]
           );
 
@@ -630,24 +589,23 @@ exports.handleWebhook = async (req, res, next) => {
         const refundStatus = refundEntity?.status || (event === 'refund.processed' ? 'processed' : 'created');
 
         if (rzpPaymentId) {
-          await conn.execute(
+          await conn.query(
             `UPDATE payments
-             SET refund_id = ?,
-                 refund_amount = ?,
-                 refund_status = ?,
+             SET refund_id = $1,
+                 refund_amount = $2,
+                 refund_status = $3,
                  refunded_at = NOW(),
-                 payment_status = CASE WHEN ? = 'processed' THEN 'REFUNDED' ELSE payment_status END
-             WHERE razorpay_payment_id = ?`,
+                 payment_status = CASE WHEN $4 = 'processed' THEN 'REFUNDED' ELSE payment_status END
+             WHERE razorpay_payment_id = $5`,
             [refundId, refundAmount, refundStatus, refundStatus, rzpPaymentId]
           );
 
-          // When refund is processed, synchronize the order payment_status to REFUNDED as well
           if (refundStatus === 'processed') {
-            await conn.execute(
+            await conn.query(
               `UPDATE orders o
-               JOIN payments p ON p.order_id = o.id
-               SET o.payment_status = 'REFUNDED'
-               WHERE p.razorpay_payment_id = ?`,
+               SET payment_status = 'REFUNDED'
+               FROM payments p
+               WHERE p.order_id = o.id AND p.razorpay_payment_id = $1`,
               [rzpPaymentId]
             );
           }
@@ -661,19 +619,18 @@ exports.handleWebhook = async (req, res, next) => {
         const errReason = refundEntity?.error_description || 'Refund processing failed';
 
         if (rzpPaymentId) {
-          await conn.execute(
+          await conn.query(
             `UPDATE payments
-             SET refund_id = ?,
+             SET refund_id = $1,
                  refund_status = 'failed',
-                 error_reason = ?
-             WHERE razorpay_payment_id = ?`,
+                 error_reason = $2
+             WHERE razorpay_payment_id = $3`,
             [refundId, errReason, rzpPaymentId]
           );
         }
       }
     });
 
-    // Always respond with 200 HTTP status as required by Razorpay webhook specifications
     return res.status(200).json({ status: 'ok' });
   } catch (error) {
     console.error('❌ [Razorpay Webhook Error]:', error);
@@ -683,20 +640,6 @@ exports.handleWebhook = async (req, res, next) => {
 
 /**
  * 4. Admin: Get all real payment records
- * Displays:
- * - order number
- * - customer name
- * - mobile
- * - Razorpay order ID
- * - Razorpay payment ID
- * - amount
- * - payment mode
- * - payment status
- * - payment method
- * - date/time
- * - COD advance / full payment
- * - remaining COD amount where applicable
- * - refund information if available
  */
 exports.getPayments = async (req, res, next) => {
   try {
@@ -711,18 +654,20 @@ exports.getPayments = async (req, res, next) => {
     const conditions = [];
 
     if (payment_status && payment_status !== 'all') {
-      conditions.push('p.payment_status = ?');
+      const statusIdx = params.length + 1;
+      conditions.push(`p.payment_status = $${statusIdx}`);
       params.push(payment_status);
       countParams.push(payment_status);
     }
 
     if (search && search.trim()) {
       const term = `%${search.trim()}%`;
+      const termIdx = params.length + 1;
       conditions.push(
-        '(o.order_number LIKE ? OR o.full_name LIKE ? OR o.primary_mobile LIKE ? OR p.transaction_id LIKE ? OR p.razorpay_order_id LIKE ? OR p.razorpay_payment_id LIKE ?)'
+        `(o.order_number ILIKE $${termIdx} OR o.full_name ILIKE $${termIdx} OR o.primary_mobile ILIKE $${termIdx} OR p.transaction_id ILIKE $${termIdx} OR p.razorpay_order_id ILIKE $${termIdx} OR p.razorpay_payment_id ILIKE $${termIdx})`
       );
-      params.push(term, term, term, term, term, term);
-      countParams.push(term, term, term, term, term, term);
+      params.push(term);
+      countParams.push(term);
     }
 
     if (conditions.length > 0) {
@@ -730,10 +675,13 @@ exports.getPayments = async (req, res, next) => {
     }
 
     const countRows = await db.query(
-      `SELECT COUNT(*) as total FROM payments p LEFT JOIN orders o ON p.order_id = o.id ${whereSql}`,
+      `SELECT COUNT(*) AS total FROM payments p LEFT JOIN orders o ON p.order_id = o.id ${whereSql}`,
       countParams
     );
     const totalItems = countRows[0].total;
+
+    const limitIdx = params.length + 1;
+    const offsetIdx = params.length + 2;
 
     const payments = await db.query(
       `SELECT p.*,
@@ -742,15 +690,15 @@ exports.getPayments = async (req, res, next) => {
               o.primary_mobile,
               o.is_delivered,
               o.is_shipped,
-              o.payment_mode as order_payment_mode,
-              o.advance_amount as order_advance_amount,
-              o.remaining_cod_amount as order_remaining_cod_amount,
-              o.created_at as order_created_at
+              o.payment_mode AS order_payment_mode,
+              o.advance_amount AS order_advance_amount,
+              o.remaining_cod_amount AS order_remaining_cod_amount,
+              o.created_at AS order_created_at
        FROM payments p
        LEFT JOIN orders o ON p.order_id = o.id
        ${whereSql}
        ORDER BY p.id DESC
-       LIMIT ? OFFSET ?`,
+       LIMIT $${limitIdx} OFFSET $${offsetIdx}`,
       [...params, pageSize, offset]
     );
 

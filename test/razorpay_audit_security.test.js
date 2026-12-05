@@ -59,7 +59,7 @@ async function runAuditTests() {
 
   try {
     // 0. Ensure test product exists
-    const [products] = await db.query('SELECT * FROM products WHERE is_active = 1 LIMIT 1');
+    const [products] = await db.query('SELECT * FROM products WHERE is_active = TRUE LIMIT 1');
     if (!products) {
       throw new Error('No active products found in DB for testing.');
     }
@@ -125,7 +125,7 @@ async function runAuditTests() {
     }
 
     // Check draft was marked FAILED
-    const [failedDraft] = await db.query('SELECT status FROM order_drafts WHERE razorpay_order_id = ?', [draftOrder.razorpayOrderId]);
+    const [failedDraft] = await db.query('SELECT status FROM order_drafts WHERE razorpay_order_id = $1', [draftOrder.razorpayOrderId]);
     if (failedDraft?.status === 'FAILED') {
       console.log('✓ PASS: Draft automatically transitioned to FAILED status after signature mismatch.');
     } else {
@@ -133,7 +133,7 @@ async function runAuditTests() {
     }
 
     // Restore draft to INITIATED for further tests
-    await db.query('UPDATE order_drafts SET status = "INITIATED" WHERE razorpay_order_id = ?', [draftOrder.razorpayOrderId]);
+    await db.query("UPDATE order_drafts SET status = 'INITIATED' WHERE razorpay_order_id = $1", [draftOrder.razorpayOrderId]);
 
     // =========================================================================
     // TEST 3: Cross-User Verification Attack (Customer B verifies Customer A's order)
@@ -193,7 +193,7 @@ async function runAuditTests() {
       }
 
       // Restore draft to INITIATED
-      await db.query('UPDATE order_drafts SET status = "INITIATED" WHERE razorpay_order_id = ?', [draftOrder.razorpayOrderId]);
+      await db.query("UPDATE order_drafts SET status = 'INITIATED' WHERE razorpay_order_id = $1", [draftOrder.razorpayOrderId]);
 
       // Mock fetchPaymentDetails returning an amount mismatch (e.g. attacker paid ₹10 instead of ₹600)
       razorpayService.fetchPaymentDetails = async () => ({
@@ -277,7 +277,7 @@ async function runAuditTests() {
     console.log(`✓ PASS: Payment verified and confirmed Order #${legitResult.orderNumber} created (ID: ${legitResult.orderId}).`);
 
     // Verify DB order status is PAID
-    const [confirmedOrder] = await db.query('SELECT * FROM orders WHERE id = ?', [legitResult.orderId]);
+    const [confirmedOrder] = await db.query('SELECT * FROM orders WHERE id = $1', [legitResult.orderId]);
     if (confirmedOrder?.payment_status === 'PAID') {
       console.log('✓ PASS: Order payment_status is PAID.');
     } else {
@@ -285,7 +285,7 @@ async function runAuditTests() {
     }
 
     // Verify payment record in DB
-    const [paymentRow] = await db.query('SELECT * FROM payments WHERE order_id = ?', [legitResult.orderId]);
+    const [paymentRow] = await db.query('SELECT * FROM payments WHERE order_id = $1', [legitResult.orderId]);
     if (paymentRow?.razorpay_payment_id === legitPayId && paymentRow?.payment_status === 'PAID') {
       console.log('✓ PASS: Payment record accurately mapped in payments table.');
     } else {
@@ -309,7 +309,7 @@ async function runAuditTests() {
       throw new Error('Idempotent replay failed!');
     }
 
-    const [payCount] = await db.query('SELECT COUNT(*) as c FROM payments WHERE order_id = ?', [legitResult.orderId]);
+    const [payCount] = await db.query('SELECT COUNT(*) as c FROM payments WHERE order_id = $1', [legitResult.orderId]);
     if (payCount.c === 1) {
       console.log('✓ PASS: Payments count is exactly 1 (no duplicate rows).');
     } else {
@@ -439,7 +439,7 @@ async function runAuditTests() {
     console.log(`Verify returned HTTP ${verifyRaceRes.status}, Webhook returned HTTP ${hookRaceRes.status}`);
 
     // Check how many orders were inserted for this razorpay_order_id
-    const ordersCreated = await db.query('SELECT id, order_number, payment_status FROM orders WHERE razorpay_order_id = ?', [raceDraft.razorpayOrderId]);
+    const ordersCreated = await db.query('SELECT id, order_number, payment_status FROM orders WHERE razorpay_order_id = $1', [raceDraft.razorpayOrderId]);
     console.log(`Total orders created for Razorpay Order ${raceDraft.razorpayOrderId}: ${ordersCreated.length}`);
 
     if (ordersCreated.length === 1) {
@@ -449,7 +449,7 @@ async function runAuditTests() {
       throw new Error(`Race condition failure: ${ordersCreated.length} orders created!`);
     }
 
-    const paymentsCreated = await db.query('SELECT id FROM payments WHERE razorpay_order_id = ?', [raceDraft.razorpayOrderId]);
+    const paymentsCreated = await db.query('SELECT id FROM payments WHERE razorpay_order_id = $1', [raceDraft.razorpayOrderId]);
     if (paymentsCreated.length === 1) {
       console.log('✓ PASS: Exactly ONE payment row created (zero duplicate payments).');
     } else {
@@ -502,7 +502,7 @@ async function runAuditTests() {
     }
 
     // Verify payments table updated to REFUNDED
-    const [refundedPayment] = await db.query('SELECT payment_status, refund_id, refund_status FROM payments WHERE razorpay_payment_id = ?', [racePayId]);
+    const [refundedPayment] = await db.query('SELECT payment_status, refund_id, refund_status FROM payments WHERE razorpay_payment_id = $1', [racePayId]);
     if (refundedPayment?.payment_status === 'REFUNDED' && refundedPayment?.refund_status === 'processed') {
       console.log(`✓ PASS: payments.payment_status updated to REFUNDED (Refund ID: ${refundedPayment.refund_id}).`);
     } else {
@@ -510,7 +510,7 @@ async function runAuditTests() {
     }
 
     // Verify orders table synchronized to REFUNDED
-    const [refundedOrder] = await db.query('SELECT payment_status FROM orders WHERE razorpay_order_id = ?', [raceDraft.razorpayOrderId]);
+    const [refundedOrder] = await db.query('SELECT payment_status FROM orders WHERE razorpay_order_id = $1', [raceDraft.razorpayOrderId]);
     if (refundedOrder?.payment_status === 'REFUNDED') {
       console.log('✓ PASS: orders.payment_status synchronized to REFUNDED.');
     } else {
@@ -528,15 +528,15 @@ async function runAuditTests() {
     // Cleanup
     console.log('\n[Cleanup] Removing audit test records...');
     for (const oid of testCleanup.orderIds) {
-      await db.query('DELETE FROM payments WHERE order_id = ?', [oid]);
-      await db.query('DELETE FROM order_items WHERE order_id = ?', [oid]);
-      await db.query('DELETE FROM orders WHERE id = ?', [oid]);
+      await db.query('DELETE FROM payments WHERE order_id = $1', [oid]);
+      await db.query('DELETE FROM order_items WHERE order_id = $1', [oid]);
+      await db.query('DELETE FROM orders WHERE id = $1', [oid]);
     }
     for (const did of testCleanup.draftOrderIds) {
-      await db.query('DELETE FROM order_drafts WHERE razorpay_order_id = ?', [did]);
+      await db.query('DELETE FROM order_drafts WHERE razorpay_order_id = $1', [did]);
     }
     for (const eid of testCleanup.eventIds) {
-      await db.query('DELETE FROM webhook_events WHERE event_id = ?', [eid]);
+      await db.query('DELETE FROM webhook_events WHERE event_id = $1', [eid]);
     }
     console.log('✓ Audit test records cleaned up.');
     const pool = db.getPool();
