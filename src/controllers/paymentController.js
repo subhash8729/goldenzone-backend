@@ -271,21 +271,21 @@ exports.verifyPayment = async (req, res, next) => {
 
       await conn.query(
         `UPDATE customers
-         SET full_name = $1,
-             secondary_mobile = $2,
+         SET full_name = CASE WHEN $1 NOT IN ('Customer', 'Not Named') AND $1 <> '' THEN $1 ELSE full_name END,
+             secondary_mobile = COALESCE($2, secondary_mobile),
              address = $3,
-             state = $4,
-             district = $5,
-             city = $6,
-             village = $7,
+             state = CASE WHEN $4 NOT IN ('India', 'N/A') AND $4 <> '' THEN $4 ELSE COALESCE(state, $4) END,
+             district = CASE WHEN $5 NOT LIKE 'PIN %' AND $5 <> 'N/A' AND $5 <> '' THEN $5 ELSE COALESCE(district, $5) END,
+             city = COALESCE($6, city),
+             village = COALESCE($7, village),
              pincode = $8
          WHERE id = $9`,
         [
-          delivery.full_name,
+          delivery.full_name || 'Customer',
           delivery.secondary_mobile || null,
           delivery.address,
-          delivery.state,
-          delivery.district,
+          delivery.state || 'India',
+          delivery.district || `PIN ${delivery.pincode}`,
           delivery.city || null,
           delivery.village || null,
           delivery.pincode,

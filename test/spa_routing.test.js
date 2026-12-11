@@ -51,7 +51,9 @@ async function runSpaRoutingTests() {
     console.log('--- 1. Customer Storefront Direct Navigation & Refresh ---');
     const customerRoutes = [
       '/',
+      '/categories',
       '/shop',
+      '/cart',
       '/checkout',
       '/orders',
       '/orders/GZ-2026-0001',

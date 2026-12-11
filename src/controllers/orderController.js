@@ -55,25 +55,35 @@ exports.createOrder = async (req, res, next) => {
       items
     } = req.body;
 
-    if (!full_name || !full_name.trim()) {
-      return res.status(400).json({ success: false, message: 'Full name is required' });
-    }
-    const cleanPrimaryMobile = String(primary_mobile || '').replace(/\D/g, '').slice(-10);
+    const resolvedFullName = (full_name && String(full_name).trim())
+      ? String(full_name).trim().slice(0, 120)
+      : (req.user?.full_name && req.user.full_name !== 'Not Named' ? req.user.full_name : 'Customer');
+    const cleanPrimaryMobile = String(primary_mobile || req.user?.mobile_number || '').replace(/\D/g, '').slice(-10);
     const cleanSecondaryMobile = secondary_mobile ? String(secondary_mobile).replace(/\D/g, '').slice(-10) : null;
     const cleanPincode = String(pincode || '').trim();
 
     if (cleanPrimaryMobile.length !== 10) {
       return res.status(400).json({ success: false, message: 'Primary mobile number is required' });
     }
-    if (!address || !address.trim()) {
+    if (!address || !String(address).trim()) {
       return res.status(400).json({ success: false, message: 'Delivery address is required' });
     }
-    if (!state || !district || !cleanPincode) {
-      return res.status(400).json({ success: false, message: 'State, District, and PIN code are required' });
-    }
-    if (!/^\d{6}$/.test(cleanPincode)) {
+    if (!cleanPincode || !/^\d{6}$/.test(cleanPincode)) {
       return res.status(400).json({ success: false, message: 'Please provide a valid 6-digit PIN code.' });
     }
+
+    const resolvedState = (state && String(state).trim())
+      ? String(state).trim().slice(0, 80)
+      : (req.user?.state ? String(req.user.state).trim().slice(0, 80) : 'India');
+    const resolvedDistrict = (district && String(district).trim())
+      ? String(district).trim().slice(0, 80)
+      : (req.user?.district ? String(req.user.district).trim().slice(0, 80) : `PIN ${cleanPincode}`);
+    const resolvedCity = (city && String(city).trim())
+      ? String(city).trim().slice(0, 80)
+      : (req.user?.city || null);
+    const resolvedVillage = (village && String(village).trim())
+      ? String(village).trim().slice(0, 80)
+      : (req.user?.village || null);
     if (!items || !Array.isArray(items) || items.length === 0) {
       return res.status(400).json({ success: false, message: 'Your cart is empty' });
     }
@@ -189,14 +199,14 @@ exports.createOrder = async (req, res, next) => {
       });
 
       const deliveryDetails = {
-        full_name: full_name.trim().slice(0, 120),
+        full_name: resolvedFullName,
         primary_mobile: cleanPrimaryMobile,
         secondary_mobile: cleanSecondaryMobile && cleanSecondaryMobile.length === 10 ? cleanSecondaryMobile : null,
-        address: address.trim(),
-        state: state.trim().slice(0, 80),
-        district: district.trim().slice(0, 80),
-        city: city ? city.trim().slice(0, 80) : null,
-        village: village ? village.trim().slice(0, 80) : null,
+        address: String(address).trim(),
+        state: resolvedState,
+        district: resolvedDistrict,
+        city: resolvedCity,
+        village: resolvedVillage,
         pincode: cleanPincode,
         validLat,
         validLng,
@@ -266,7 +276,7 @@ exports.getSavedAddress = async (req, res, next) => {
   try {
     const customerId = req.user.id;
     const rows = await db.query(
-      `SELECT full_name, secondary_mobile, address, state, district, city, village, pincode
+      `SELECT full_name, mobile_number, secondary_mobile, address, state, district, city, village, pincode
        FROM customers
        WHERE id = $1`,
       [customerId]
@@ -320,6 +330,8 @@ exports.getCustomerOrders = async (req, res, next) => {
         payment_mode: ord.payment_mode || 'ONLINE',
         relative_time: getRelativeTimeString(ord.created_at),
         formatted_date: formatReadableDate(ord.created_at),
+        formatted_shipped_date: ord.shipped_at ? formatReadableDate(ord.shipped_at) : null,
+        formatted_delivered_date: ord.delivered_at ? formatReadableDate(ord.delivered_at) : null,
         items: items.map((it) => ({
           ...it,
           unit_price: parseFloat(it.unit_price),
@@ -347,9 +359,10 @@ exports.getOrderByNumber = async (req, res, next) => {
       return res.status(401).json({ success: false, message: 'Please log in to view order tracking.' });
     }
 
+    const cleanOrderNumber = String(orderNumber || '').trim();
     const orders = await db.query(
-      `SELECT * FROM orders WHERE order_number = $1 AND deleted_at IS NULL LIMIT 1`,
-      [orderNumber]
+      `SELECT * FROM orders WHERE UPPER(order_number) = UPPER($1) AND deleted_at IS NULL LIMIT 1`,
+      [cleanOrderNumber]
     );
 
     if (orders.length === 0) {
@@ -425,6 +438,8 @@ exports.getOrderByNumber = async (req, res, next) => {
         payment_mode: order.payment_mode || 'ONLINE',
         relative_time: getRelativeTimeString(order.created_at),
         formatted_date: formatReadableDate(order.created_at),
+        formatted_shipped_date: order.shipped_at ? formatReadableDate(order.shipped_at) : null,
+        formatted_delivered_date: order.delivered_at ? formatReadableDate(order.delivered_at) : null,
         tracking_step: trackingStep,
         current_status: currentStatusText,
         timeline: trackingTimeline,

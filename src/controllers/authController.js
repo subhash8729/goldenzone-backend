@@ -118,7 +118,10 @@ exports.updateCustomerProfile = async (req, res, next) => {
       pincode
     } = req.body;
 
-    const assignedName = (full_name && full_name.trim()) ? full_name.trim() : 'Not Named';
+    const existing = req.user || {};
+    const assignedName = full_name !== undefined
+      ? ((full_name && full_name.trim()) ? full_name.trim() : 'Not Named')
+      : (existing.full_name || 'Not Named');
 
     const updated = await db.query(
       `UPDATE customers
@@ -134,13 +137,13 @@ exports.updateCustomerProfile = async (req, res, next) => {
        RETURNING *`,
       [
         assignedName,
-        secondary_mobile || null,
-        address || null,
-        state || null,
-        district || null,
-        city || null,
-        village || null,
-        pincode || null,
+        secondary_mobile !== undefined ? (secondary_mobile || null) : (existing.secondary_mobile || null),
+        address !== undefined ? (address || null) : (existing.address || null),
+        state !== undefined ? (state || null) : (existing.state || null),
+        district !== undefined ? (district || null) : (existing.district || null),
+        city !== undefined ? (city || null) : (existing.city || null),
+        village !== undefined ? (village || null) : (existing.village || null),
+        pincode !== undefined ? (pincode || null) : (existing.pincode || null),
         customerId
       ]
     );
