@@ -248,7 +248,7 @@ exports.getProductDetail = async (req, res, next) => {
       review_count: reviews.length,
       average_rating: reviews.length > 0
         ? (reviews.reduce((acc, r) => acc + r.rating, 0) / reviews.length).toFixed(1)
-        : '4.9',
+        : null,
       related: related.map((r) => ({
         ...r,
         regular_price: parseFloat(r.regular_price),
